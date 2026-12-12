@@ -212,15 +212,62 @@ function renderReaderShell() {
   scroller.append(wrap);
   app.append(scroller);
 
-  // swipe with finger to turn pages (pen is reserved for ink)
-  let touchX: number | null = null;
-  scroller.addEventListener('pointerdown', (e) => { if (e.pointerType === 'touch') touchX = e.clientX; });
-  scroller.addEventListener('pointerup', (e) => {
-    if (e.pointerType !== 'touch' || touchX == null) return;
-    const dx = e.clientX - touchX;
-    touchX = null;
-    if (Math.abs(dx) > 90 && R!.zoom <= 1.01) void gotoPage(R!.page + (dx < 0 ? 1 : -1));
+  // Finger drag scrolls the page; horizontal swipe turns pages at fit-width.
+  // The ink canvas covers the whole page with touch-action:none (so the pen
+  // never scrolls while writing), which also disables native touch scrolling
+  // — hence scrolling is driven manually here for touch pointers. The pen is
+  // ignored here and only writes. When ink is off, the ink layer lets touches
+  // through and the browser scrolls natively, so manual drag stays out.
+  interface TouchDrag {
+    id: number; startX: number; startY: number;
+    startLeft: number; startTop: number;
+    lastY: number; lastTime: number; vy: number;
+  }
+  let drag: TouchDrag | null = null;
+  let inertiaRaf = 0;
+  const stopInertia = () => { if (inertiaRaf) cancelAnimationFrame(inertiaRaf); inertiaRaf = 0; };
+  scroller.addEventListener('pointerdown', (e) => {
+    if (e.pointerType !== 'touch' || !R!.inkEnabled) return;
+    stopInertia();
+    drag = {
+      id: e.pointerId, startX: e.clientX, startY: e.clientY,
+      startLeft: scroller.scrollLeft, startTop: scroller.scrollTop,
+      lastY: e.clientY, lastTime: e.timeStamp, vy: 0,
+    };
+    try { scroller.setPointerCapture(e.pointerId); } catch { /* not critical */ }
   });
+  scroller.addEventListener('pointermove', (e) => {
+    if (e.pointerType !== 'touch' || !drag || e.pointerId !== drag.id) return;
+    scroller.scrollLeft = drag.startLeft - (e.clientX - drag.startX);
+    scroller.scrollTop = drag.startTop - (e.clientY - drag.startY);
+    const dt = e.timeStamp - drag.lastTime;
+    if (dt > 0) drag.vy = (e.clientY - drag.lastY) / dt; // px per ms
+    drag.lastY = e.clientY;
+    drag.lastTime = e.timeStamp;
+  });
+  const endDrag = (e: PointerEvent, cancelled: boolean) => {
+    if (e.pointerType !== 'touch' || !drag || e.pointerId !== drag.id) return;
+    const dx = e.clientX - drag.startX;
+    const dy = e.clientY - drag.startY;
+    const vy = drag.vy;
+    drag = null;
+    if (cancelled) return;
+    if (Math.abs(dx) > 90 && Math.abs(dx) > Math.abs(dy) * 1.5 && R!.zoom <= 1.01) {
+      void gotoPage(R!.page + (dx < 0 ? 1 : -1));
+      return;
+    }
+    // Momentum: keep scrolling briefly after a flick.
+    let velocity = -vy * 16; // px per frame at 60fps
+    if (Math.abs(velocity) < 2) return;
+    const step = () => {
+      scroller.scrollTop += velocity;
+      velocity *= 0.94;
+      inertiaRaf = Math.abs(velocity) >= 0.5 ? requestAnimationFrame(step) : 0;
+    };
+    inertiaRaf = requestAnimationFrame(step);
+  };
+  scroller.addEventListener('pointerup', (e) => endDrag(e, false));
+  scroller.addEventListener('pointercancel', (e) => endDrag(e, true));
 }
 
 async function gotoPage(page: number) {
@@ -464,8 +511,9 @@ function attachInk(ink: HTMLCanvasElement, cssW: number, cssH: number, dpr: numb
   };
   ink.addEventListener('pointerup', (e) => void finish(e));
   ink.addEventListener('pointercancel', (e) => void finish(e));
-  // Prevent pen from scrolling the page while writing.
-  ink.addEventListener('touchmove', (e) => e.preventDefault(), { passive: false });
+  // No touchmove preventDefault here: it blocked finger scrolling too.
+  // The pen is kept from scrolling by touch-action:none on .ink-canvas,
+  // and finger drags are turned into scrolling by the scroller handlers.
 }
 
 window.addEventListener('resize', () => { if (R) void loadPage(); });
