@@ -69,11 +69,20 @@ fileInput.onchange = async () => {
   const file = fileInput.files?.[0];
   fileInput.value = '';
   if (!file) return;
+  let book: BookRecord;
   try {
-    const book = await desktopApi.article.pdf.importFile(file);
-    await openBook(book.id);
+    book = await desktopApi.article.pdf.importFile(file);
   } catch (err) {
     alert(`导入失败：${err instanceof Error ? err.message : String(err)}`);
+    return;
+  }
+  // The book is already in the library at this point; a reader/render
+  // failure must not be reported as an import failure.
+  try {
+    await openBook(book.id);
+  } catch (err) {
+    alert(`已导入书库，但打开失败：${err instanceof Error ? err.message : String(err)}`);
+    void showLibrary();
   }
 };
 
@@ -93,10 +102,21 @@ interface ReaderState {
 
 let R: ReaderState | null = null;
 
+let bookObjectUrl: string | null = null;
+
 async function openBook(id: string) {
   const book = await getBook(id);
   if (!book) return;
-  const doc = await pdfjs.getDocument({ data: book.data.slice(0), standardFontDataUrl: 'standard_fonts/' }).promise;
+  if (R) { void R.doc.destroy(); R = null; }
+  if (bookObjectUrl) URL.revokeObjectURL(bookObjectUrl);
+  // Blob URL + range requests: pdf.js reads the 50MB file in chunks
+  // instead of us slicing a second full copy of the ArrayBuffer.
+  bookObjectUrl = URL.createObjectURL(new Blob([book.data], { type: 'application/pdf' }));
+  const doc = await pdfjs.getDocument({
+    url: bookObjectUrl,
+    standardFontDataUrl: 'standard_fonts/',
+    rangeChunkSize: 1024 * 1024,
+  }).promise;
   R = {
     book, doc,
     page: Math.min(Math.max(1, book.lastPage), doc.numPages),
@@ -115,7 +135,12 @@ function renderReaderShell() {
   app.innerHTML = '';
   const header = el('header', 'bar reader-bar');
   const back = el('button', 'btn', '← 书库') as HTMLButtonElement;
-  back.onclick = () => { R = null; void showLibrary(); };
+  back.onclick = () => {
+    if (R) void R.doc.destroy();
+    R = null;
+    if (bookObjectUrl) { URL.revokeObjectURL(bookObjectUrl); bookObjectUrl = null; }
+    void showLibrary();
+  };
   const title = el('div', 'title grow', R!.book.title);
   const prev = el('button', 'btn', '上一页') as HTMLButtonElement;
   prev.onclick = () => void gotoPage(R!.page - 1);
@@ -237,10 +262,23 @@ async function loadPage() {
   canvas.style.width = `${viewport.width}px`;
   canvas.style.height = `${viewport.height}px`;
   wrap.append(canvas);
-  await page.render({
-    canvas,
-    viewport: page.getViewport({ scale: cssScale * dpr }),
-  } as unknown as Parameters<typeof page.render>[0]).promise;
+  // pdfjs-dist 4.x render() takes canvasContext (the { canvas } form is
+  // pdf.js v5). Passing { canvas } made pdf.js read .canvas off an
+  // undefined canvasContext and the page never painted.
+  const ctx = canvas.getContext('2d');
+  if (!ctx) throw new Error('无法创建画布上下文');
+  try {
+    await page.render({
+      canvasContext: ctx,
+      viewport: page.getViewport({ scale: cssScale * dpr }),
+    }).promise;
+  } catch (err) {
+    // A single page failing to render should not blank the whole reader:
+    // keep ink/highlight layers usable and tell the user.
+    const msg = el('div', 'render-error',
+      `本页渲染失败：${err instanceof Error ? err.message : String(err)}`);
+    wrap.append(msg);
+  }
 
   // text layer (for selection -> highlight)
   const textDiv = el('div', 'text-layer');

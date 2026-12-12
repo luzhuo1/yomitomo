@@ -29,3 +29,5 @@ html, body { margin: 0; height: 100%; font-family: system-ui, "Noto Sans SC", sa
 .hl-layer { position: absolute; inset: 0; pointer-events: none; }
 .hl-rect { position: absolute; border-radius: 2px; }
 .ink-canvas { position: absolute; inset: 0; touch-action: none; }
+
+.render-error { position:absolute; inset:auto 12px 12px 12px; background:#fef2f2; color:#b91c1c; padding:10px 12px; border-radius:8px; font-size:14px; }

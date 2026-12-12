@@ -246,12 +246,25 @@ const skeleton = {
 
 // ---- implemented subset (overrides) -------------------------------------
 async function importPdfFile(file: File): Promise<BookRecord> {
-  const data = await file.arrayBuffer();
   const { getDocument } = await import('pdfjs-dist');
-  const doc = await getDocument({ data: data.slice(0), standardFontDataUrl: 'standard_fonts/' }).promise;
+  // Validate + page count via a Blob URL with range requests, so a large
+  // PDF (50MB+) is not fully copied/parsed at import time. Only the
+  // header/xref is read here; pages load lazily in the reader.
+  const url = URL.createObjectURL(file);
+  let pageCount: number;
+  try {
+    const doc = await getDocument({
+      url, standardFontDataUrl: 'standard_fonts/', rangeChunkSize: 1024 * 1024,
+    }).promise;
+    pageCount = doc.numPages;
+    await doc.destroy();
+  } finally {
+    URL.revokeObjectURL(url);
+  }
+  const data = await file.arrayBuffer();
   const book: BookRecord = {
     id: uid(), title: file.name.replace(/\.pdf$/i, ''), format: 'pdf',
-    size: file.size, pageCount: doc.numPages, lastPage: 1,
+    size: file.size, pageCount, lastPage: 1,
     addedAt: Date.now(), updatedAt: Date.now(), data,
   };
   await putBook(book);
