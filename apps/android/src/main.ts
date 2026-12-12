@@ -5,9 +5,15 @@ import { installAndroidDesktopApi } from './platform/android-desktop-api';
 import {
   uid, listBooks, getBook, putBook, deleteBook,
   getStrokes, putStroke, deleteStroke,
-  getHighlights, putHighlight,
+  getHighlights, getBookHighlights, putHighlight, deleteHighlight,
   type BookRecord, type InkStroke, type Highlight, type InkPoint,
 } from './db';
+import { parseEpub } from './epub';
+import { importArticleUrl } from './article';
+import {
+  openTextBook, showSettings, showStats, showDistillations,
+  renderDiscussion, trackReading,
+} from './features';
 
 pdfjs.GlobalWorkerOptions.workerSrc = workerUrl;
 
@@ -33,26 +39,37 @@ const el = (tag: string, cls?: string, text?: string) => {
 async function showLibrary() {
   app.innerHTML = '';
   const header = el('header', 'bar');
-  header.append(el('div', 'title', 'Yomitomo 书库'));
-  const importBtn = el('button', 'btn primary', '导入 PDF') as HTMLButtonElement;
+  header.append(el('div', 'title grow', 'Yomitomo 书库'));
+  const importBtn = el('button', 'btn primary', '导入书籍') as HTMLButtonElement;
   importBtn.onclick = () => fileInput.click();
-  header.append(importBtn);
+  const urlBtn = el('button', 'btn', '导入网页') as HTMLButtonElement;
+  urlBtn.onclick = () => void importUrlFlow();
+  const distillBtn = el('button', 'btn', '蒸馏') as HTMLButtonElement;
+  distillBtn.onclick = () => void showDistillations(app, () => void showLibrary());
+  const statsBtn = el('button', 'btn', '统计') as HTMLButtonElement;
+  statsBtn.onclick = () => void showStats(app, () => void showLibrary());
+  const settingsBtn = el('button', 'btn', '设置') as HTMLButtonElement;
+  settingsBtn.onclick = () => void showSettings(app, () => void showLibrary());
+  header.append(importBtn, urlBtn, distillBtn, statsBtn, settingsBtn);
   app.append(header);
 
   const list = el('main', 'library');
   app.append(list);
   const books = await listBooks();
   if (!books.length) {
-    list.append(el('p', 'empty', '还没有书。点右上角「导入 PDF」，从平板文件里选一本开始读。'));
+    list.append(el('p', 'empty', '还没有书。点「导入书籍」选 PDF/EPUB，或「导入网页」粘贴文章链接。'));
     return;
   }
   for (const b of books) {
     const card = el('div', 'book-card');
     const info = el('div', 'book-info');
     info.append(el('div', 'book-title', b.title));
-    info.append(el('div', 'book-meta', `${b.pageCount} 页 · 读到第 ${b.lastPage} 页 · ${(b.size / 1024 / 1024).toFixed(1)} MB`));
+    const unit = b.format === 'pdf' ? '页' : b.format === 'epub' ? '章' : '';
+    const progress = b.format === 'article' ? '网页文章' : `${b.pageCount} ${unit} · 读到第 ${b.lastPage} ${unit}`;
+    info.append(el('div', 'book-meta',
+      `${b.format.toUpperCase()}${b.author ? ` · ${b.author}` : ''} · ${progress} · ${(b.size / 1024 / 1024).toFixed(1)} MB`));
     const open = el('button', 'btn primary', '打开') as HTMLButtonElement;
-    open.onclick = () => void openBook(b.id);
+    open.onclick = () => void openAnyBook(b.id, b.format);
     const del = el('button', 'btn danger', '删除') as HTMLButtonElement;
     del.onclick = async () => {
       if (confirm(`删除《${b.title}》及其全部批注？`)) {
@@ -65,13 +82,53 @@ async function showLibrary() {
   }
 }
 
+async function openAnyBook(id: string, format: BookRecord['format']) {
+  try {
+    if (format === 'pdf') await openBook(id);
+    else await openTextBook(app, id, () => void showLibrary());
+  } catch (err) {
+    alert(`打开失败：${err instanceof Error ? err.message : String(err)}`);
+    void showLibrary();
+  }
+}
+
+async function importUrlFlow() {
+  const url = prompt('粘贴文章链接：');
+  if (!url?.trim()) return;
+  try {
+    const article = await importArticleUrl(url);
+    const book: BookRecord = {
+      id: uid(), title: article.title, author: article.author, format: 'article',
+      size: new Blob([article.contentHtml]).size, pageCount: 1, lastPage: 1,
+      sourceUrl: article.sourceUrl, addedAt: Date.now(), updatedAt: Date.now(),
+      data: new ArrayBuffer(0), contentHtml: article.contentHtml,
+    };
+    await putBook(book);
+    await openAnyBook(book.id, 'article');
+  } catch (err) {
+    alert(`导入网页失败：${err instanceof Error ? err.message : String(err)}`);
+  }
+}
+
 fileInput.onchange = async () => {
   const file = fileInput.files?.[0];
   fileInput.value = '';
   if (!file) return;
   let book: BookRecord;
   try {
-    book = await desktopApi.article.pdf.importFile(file);
+    if (/\.epub$/i.test(file.name)) {
+      const data = await file.arrayBuffer();
+      const epub = await parseEpub(data); // validate + metadata/chapter count
+      book = {
+        id: uid(), title: epub.title, author: epub.author, format: 'epub',
+        size: file.size, pageCount: epub.chapters.length, lastPage: 1,
+        addedAt: Date.now(), updatedAt: Date.now(), data,
+      };
+      epub.dispose();
+      await putBook(book);
+    } else {
+      book = await desktopApi.article.pdf.importFile(file);
+    }
   } catch (err) {
     alert(`导入失败：${err instanceof Error ? err.message : String(err)}`);
     return;
@@ -79,7 +136,7 @@ fileInput.onchange = async () => {
   // The book is already in the library at this point; a reader/render
   // failure must not be reported as an import failure.
   try {
-    await openBook(book.id);
+    await openAnyBook(book.id, book.format);
   } catch (err) {
     alert(`已导入书库，但打开失败：${err instanceof Error ? err.message : String(err)}`);
     void showLibrary();
@@ -98,6 +155,7 @@ interface ReaderState {
   width: number;
   eraser: boolean;
   inkEnabled: boolean;
+  tracker: ReturnType<typeof trackReading>;
 }
 
 let R: ReaderState | null = null;
@@ -107,7 +165,7 @@ let bookObjectUrl: string | null = null;
 async function openBook(id: string) {
   const book = await getBook(id);
   if (!book) return;
-  if (R) { void R.doc.destroy(); R = null; }
+  if (R) { R.tracker.stop(); void R.doc.destroy(); R = null; }
   if (bookObjectUrl) URL.revokeObjectURL(bookObjectUrl);
   // Blob URL + range requests: pdf.js reads the 50MB file in chunks
   // instead of us slicing a second full copy of the ArrayBuffer.
@@ -126,6 +184,7 @@ async function openBook(id: string) {
     width: Number(localStorage.getItem('ink-width') || 2.5),
     eraser: false,
     inkEnabled: true,
+    tracker: trackReading(book.id),
   };
   renderReaderShell();
   await loadPage();
@@ -136,7 +195,7 @@ function renderReaderShell() {
   const header = el('header', 'bar reader-bar');
   const back = el('button', 'btn', '← 书库') as HTMLButtonElement;
   back.onclick = () => {
-    if (R) void R.doc.destroy();
+    if (R) { R.tracker.stop(); void R.doc.destroy(); }
     R = null;
     if (bookObjectUrl) { URL.revokeObjectURL(bookObjectUrl); bookObjectUrl = null; }
     void showLibrary();
@@ -201,7 +260,11 @@ function renderReaderShell() {
   };
   const hlBtn = el('button', 'btn', '划线选中文字') as HTMLButtonElement;
   hlBtn.onclick = () => void saveSelectionHighlight();
-  tools.append(widthSel, eraserBtn, undoBtn, inkToggle, hlBtn,
+  const askBtn = el('button', 'btn', '问 AI') as HTMLButtonElement;
+  askBtn.onclick = () => void askSelection();
+  const notesBtn = el('button', 'btn', '批注') as HTMLButtonElement;
+  notesBtn.onclick = () => void showPdfNotes();
+  tools.append(widthSel, eraserBtn, undoBtn, inkToggle, hlBtn, askBtn, notesBtn,
     el('span', 'hint', '手写笔书写 · 手指翻页/滚动 · 关手写后可长按选字'));
   app.append(tools);
 
@@ -275,6 +338,7 @@ async function gotoPage(page: number) {
   const target = Math.min(Math.max(1, page), R.doc.numPages);
   if (target === R.page) return;
   R.page = target;
+  R.tracker.pageTurned();
   R.book.lastPage = target;
   R.book.updatedAt = Date.now();
   await putBook(R.book);
@@ -404,6 +468,74 @@ async function saveSelectionHighlight() {
   R.highlights.push(highlight);
   sel.removeAllRanges();
   drawHighlights();
+}
+
+// ------------------------------------------------------- PDF notes / AI
+function openSidePanel(title: string): HTMLElement {
+  app.querySelector('.panel')?.remove();
+  const panel = el('aside', 'panel');
+  const head = el('div', 'panel-head');
+  head.append(el('div', 'title grow', title));
+  const close = el('button', 'btn', '关闭') as HTMLButtonElement;
+  close.onclick = () => panel.remove();
+  head.append(close);
+  const body = el('div', 'panel-body');
+  panel.append(head, body);
+  app.append(panel);
+  return body;
+}
+
+async function pageText(pageNum: number): Promise<string> {
+  if (!R) return '';
+  try {
+    const page = await R.doc.getPage(pageNum);
+    const tc = await page.getTextContent();
+    return tc.items.map((i) => ('str' in i ? i.str : '')).join(' ');
+  } catch { return ''; }
+}
+
+async function askSelection() {
+  if (!R) return;
+  const quote = window.getSelection()?.toString().trim() ?? '';
+  const body = openSidePanel('问 AI');
+  await renderDiscussion(body, {
+    book: R.book, highlight: null, quote,
+    context: () => pageText(R!.page),
+  });
+}
+
+async function showPdfNotes() {
+  if (!R) return;
+  const body = openSidePanel('全部批注');
+  const highlights = await getBookHighlights(R.book.id);
+  if (!highlights.length) {
+    body.append(el('p', 'empty', '还没有划线。关「手写」长按选字后点「划线选中文字」。'));
+    return;
+  }
+  for (const h of highlights) {
+    const item = el('div', 'note-item');
+    item.append(el('div', 'note-quote', h.text));
+    if (h.thought) item.append(el('div', 'note-thought', h.thought));
+    item.append(el('div', 'book-meta', `第 ${h.page} 页 · ${new Date(h.createdAt).toLocaleString()}`));
+    item.onclick = async () => {
+      if (h.page !== R!.page) await gotoPage(h.page);
+      const panelBody = openSidePanel('批注');
+      await renderDiscussion(panelBody, {
+        book: R!.book, highlight: h, quote: h.text,
+        context: () => pageText(h.page),
+      });
+      const del = el('button', 'btn danger', '删除这条划线') as HTMLButtonElement;
+      del.onclick = async () => {
+        if (!confirm('删除这条划线及其讨论？')) return;
+        await deleteHighlight(h.id);
+        R!.highlights = R!.highlights.filter((x) => x.id !== h.id);
+        drawHighlights();
+        app.querySelector('.panel')?.remove();
+      };
+      panelBody.append(del);
+    };
+    body.append(item);
+  }
 }
 
 // ---------------------------------------------------------------- ink

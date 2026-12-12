@@ -10,7 +10,39 @@
 即可逐步替换壳 UI，平台层不动。未实现的接口抛 `NotImplementedError`
 并点名功能，不静默失败。
 
-## 今晚已实现（MVP 纵切）
+## 已实现
+
+第二轮（本轮）：
+
+- **EPUB 导入与阅读**：自研 ZIP（DecompressionStream）+ OPF/spine/TOC
+  （EPUB3 nav / EPUB2 NCX）解析，无外部依赖；章节渲染、目录、翻章、
+  字号、滚动进度恢复、内链跳章、图片 blob 化、脚本消毒。
+  划线锚点为 quote+上下文（对齐桌面 TextAnchor 思路），改字号不漂移；
+  点划线打开批注面板。AZW3/MOBI 未做。
+- **网页文章导入**：粘贴 URL，CapacitorHttp 原生抓取（绕 CORS），
+  轻量 readability 提取（语义标签优先、链接密度评分、去噪、链接
+  绝对化），存为文章在文本阅读器里读，可划线/提问。
+- **AI 助手**：设置页填 OpenAI 兼容接口（baseURL/API key/模型/助手名，
+  本机存储），测试连接、拉模型列表；阅读页选中文本「问 AI」，
+  批注面板里写想法、发评论、@助手 提问（带原文+上下文+讨论历史）。
+  只在显式点击时调用（产品红线）。ChatGPT OAuth 未做。
+- **蒸馏**：选一本书的划线聚合生成卡片（引文+想法原样），可编辑、
+  可选 AI 润色、导出 Markdown、删除；删书后卡片保留。
+- **备份/恢复**：导出 JSON（书库/划线/想法/讨论/笔迹/蒸馏/统计，
+  可选含原文件 base64，不含 API key），系统分享或下载；
+  导入为合并覆盖、不删除现有数据。
+- **阅读统计**：阅读时长（可见时累计）、翻页/翻章、划线数；
+  今日/累计/最近 7 天/按书。
+- **阅读记忆**：关键词检索划线/想法/蒸馏（无 AI 可用）；
+  embedding 语义检索留设置入口说明，待原型验证。
+- **微信读书**：设置入口（API key 本机存储 + 外部浏览器打开），
+  同步未接入。
+- 以上均已挂到 DesktopApi 适配层对应路由（ebook.importFile、
+  article.importUrl、provider.*、data.backup/restore、
+  library.distillations.list/quickSearch、readingMemory.library.search、
+  weRead.get/saveSettings、article.readStatsSummaries）。
+
+第一轮（MVP 纵切）：
 
 - Capacitor 壳（appId `app.yomitomo.android`），书库列表、删除
 - 导入 PDF（系统文件选择器），pdf.js 本地打包渲染（无境外 CDN），
@@ -31,15 +63,15 @@
 | --- | --- | --- |
 | PDF 导入/阅读 | ✅ 已实现 | 后续换回原 pdfium 渲染管线 |
 | 手写笔批注 | ✅ 已实现（新增，桌面没有） | EPUB 手写锚段落，见下 |
-| 划线高亮/想法 | ⚠️ 高亮已实现，想法未 | 挂原 reader-ui 批注侧栏 |
-| EPUB/AZW3/MOBI | ❌ 未实现 | 复用 packages/core EPUB 索引 + reader-ui；AZW3/MOBI 解析在桌面 main，需搬运 |
-| 网页文章导入 | ❌ 未实现 | core 的 defuddle 提取 + WebView DOMParser 替代 jsdom |
-| AI 助手/讨论/@助手 | ❌ 接口已留 | packages/ai 为 fetch 直连，可移植；API key 存安卓 Keystore；ChatGPT OAuth 改系统浏览器+deep link，或先只支持 API key |
-| 蒸馏/沉淀 | ❌ 接口已留 | 随 renderer 挂载恢复 |
-| 微信读书同步 | ❌ 接口已留 | API 同步可移植；内嵌阅读器降级为外部浏览器打开 |
-| embedding 阅读记忆检索 | ❌ 接口已留 | 300M 模型在 WebView 跑 transformers.js 需原型验证性能/发热；不行降级关键词检索（产品红线允许）或原生推理 |
-| 备份/恢复 | ❌ 接口已留 | 导出/导入 JSON+原文件到系统文件；与桌面互通靠备份文件（无实时同步） |
-| 阅读统计 | ❌ 接口已留 | 本地统计，随 renderer 恢复 |
+| 划线高亮/想法/讨论 | ✅ PDF/EPUB/文章划线、想法、评论、@助手 | 视觉仍为壳 UI，挂原 reader-ui 后对齐 |
+| EPUB | ✅ 导入/目录/阅读/划线 | AZW3/MOBI 未实现，解析在桌面 main，需搬运 |
+| 网页文章导入 | ✅ URL 抓取+正文提取 | 提取为轻量实现，非桌面 defuddle 全量 |
+| AI 助手/讨论/@助手 | ✅ OpenAI 兼容接口、选段提问、讨论串 | API key 暂存 localStorage，待 Keystore；ChatGPT OAuth 未做 |
+| 蒸馏/沉淀 | ✅ 聚合划线成卡、编辑、AI 润色、导出 MD | 桌面沉淀流程的完整形态待 renderer 挂载 |
+| 微信读书同步 | ⚠️ 设置入口已留，同步未接入 | API 同步可移植；内嵌阅读器降级为外部浏览器打开 |
+| embedding 阅读记忆检索 | ⚠️ 关键词检索已实现，语义检索待原型 | 300M 模型在 WebView 跑 transformers.js 需验证性能/发热；或原生推理 |
+| 备份/恢复 | ✅ JSON 导出/合并导入，可选含原文件 | 与桌面互通靠备份文件（无实时同步） |
+| 阅读统计 | ✅ 时长/翻页/划线，今日/7天/按书 | 本地统计 |
 | 双语翻译 | ❌ 接口已留 | 随 AI provider 一起 |
 | 应用锁 | ❌ 接口已留 | PIN + Keystore |
 | 区域截图 | 🚫 降级 | 安卓无对应形态；改系统截图或整页截图 |
@@ -75,10 +107,18 @@ GitHub Actions：推送 `android` 分支或手动触发
 2. 手写笔书写：压感粗细变化、手指滑动不留痕、掌根 resting 不误触
 3. 橡皮/撤销/换色；杀掉应用重开，笔迹与进度还在
 4. 关「手写」长按选字 → 划线 → 重开高亮还在
+5. 导入 EPUB → 目录跳章 → 划线 → 点划线写想法、@助手 提问
+6. 导入网页文章链接 → 正文是否干净 → 划线
+7. 设置填 AI 接口 → 测试连接 → 选段问 AI
+8. 蒸馏：选划线生成卡片 → 编辑 → 导出 MD
+9. 备份导出（不含/含原文件）→ 导入恢复；统计页数字是否合理
 
 ## 已知问题
 
-- EPUB 尚未支持；扫描版 PDF 无文本层时不能划线（手写不受影响）
+- AZW3/MOBI 尚未支持；扫描版 PDF 无文本层时不能划线（手写不受影响）
+- EPUB 手写墨迹未做（流式排版锚点漂移），EPUB 用划线+想法
+- 网页提取为轻量实现，复杂站点（需登录/脚本渲染）可能提取失败
+- AI API key 暂存 localStorage，未进安卓 Keystore
 - 大 PDF 全文件存 IndexedDB，超大文件（>200MB）未测
 - 壳 UI 是纵切验证用界面，不是原 renderer；视觉与桌面不一致，
   挂载原 renderer 后解决

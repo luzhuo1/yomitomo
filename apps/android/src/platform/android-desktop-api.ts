@@ -12,9 +12,13 @@
 // explicit instead of silent. See README-ANDROID.md feature table.
 import {
   uid, listBooks, getBook, putBook, deleteBook,
-  getStrokes, putStroke, deleteStroke, getHighlights, putHighlight, deleteHighlight,
-  type BookRecord,
+  getStrokes, putStroke, deleteStroke, getHighlights, getAllHighlights, putHighlight, deleteHighlight,
+  listDistillations, listStats, exportBackup, importBackup,
+  type BookRecord, type BackupFile,
 } from '../db';
+import { parseEpub } from '../epub';
+import { importArticleUrl } from '../article';
+import { loadProvider, saveProvider, testProvider, listModels, type ProviderSettings } from '../ai';
 
 export class NotImplementedError extends Error {
   constructor(feature: string) {
@@ -315,6 +319,76 @@ export function createAndroidDesktopApi(): AndroidDesktopApi {
   app.openUrl = async (url: string) => { window.open(url, '_blank'); };
   app.showMainWindow = () => undefined;
   app.onMenuCommand = noopEvent;
+
+  // EPUB import + web article import (shell reader renders both).
+  const ebook = article.ebook as Record<string, unknown>;
+  ebook.importFile = async (file: File): Promise<BookRecord> => {
+    const data = await file.arrayBuffer();
+    const epub = await parseEpub(data);
+    const book: BookRecord = {
+      id: uid(), title: epub.title, author: epub.author, format: 'epub',
+      size: file.size, pageCount: epub.chapters.length, lastPage: 1,
+      addedAt: Date.now(), updatedAt: Date.now(), data,
+    };
+    epub.dispose();
+    await putBook(book);
+    return book;
+  };
+  ebook.readFile = async (id: string) => getBook(id);
+  article.importUrl = async (url: string): Promise<BookRecord> => {
+    const extracted = await importArticleUrl(url);
+    const book: BookRecord = {
+      id: uid(), title: extracted.title, author: extracted.author, format: 'article',
+      size: new Blob([extracted.contentHtml]).size, pageCount: 1, lastPage: 1,
+      sourceUrl: extracted.sourceUrl, addedAt: Date.now(), updatedAt: Date.now(),
+      data: new ArrayBuffer(0), contentHtml: extracted.contentHtml,
+    };
+    await putBook(book);
+    return book;
+  };
+  article.readStatsSummaries = async () => listStats();
+
+  // AI provider settings (OpenAI-compatible). ChatGPT OAuth stays
+  // not-implemented; API-key providers work.
+  const provider = api.provider as Record<string, unknown>;
+  provider.save = async (p: ProviderSettings) => saveProvider(p);
+  provider.readApiKey = async () => loadProvider().apiKey;
+  provider.test = async () => testProvider();
+  provider.listModels = async () => listModels();
+
+  // Backup / restore as JSON (merge import, never deletes).
+  const data = api.data as Record<string, unknown>;
+  data.backupFullData = async (includeFiles = false) => exportBackup(Boolean(includeFiles));
+  data.backupDatabase = async () => exportBackup(false);
+  data.restoreFullData = async (file: BackupFile) => importBackup(file);
+  data.restoreDatabase = async (file: BackupFile) => importBackup(file);
+
+  const library = api.library as Record<string, Record<string, unknown>> & { quickSearch: unknown };
+  library.distillations.list = async () => listDistillations();
+  library.quickSearch = async (query: string) => {
+    const q = String(query ?? '').trim();
+    if (!q) return [];
+    const [highlights, distillations] = await Promise.all([getAllHighlights(), listDistillations()]);
+    return [
+      ...highlights.filter((h) => h.text.includes(q) || h.thought?.includes(q))
+        .map((h) => ({ kind: 'highlight', id: h.id, bookId: h.bookId, text: h.text })),
+      ...distillations.filter((d) => d.title.includes(q) || d.body.includes(q))
+        .map((d) => ({ kind: 'distillation', id: d.id, text: d.title })),
+    ];
+  };
+
+  // Reading memory: keyword fallback now; embedding model is a later
+  // prototype (see README). Search must work without AI (product red line).
+  const readingMemory = api.readingMemory as Record<string, Record<string, unknown>>;
+  readingMemory.library.search = library.quickSearch as Record<string, unknown>;
+
+  // WeRead: settings persist; sync itself not yet wired.
+  const weRead = api.weRead as Record<string, unknown>;
+  weRead.getSettings = async () => ({ apiKey: localStorage.getItem('weread-api-key') || '' });
+  weRead.saveSettings = async (s: { apiKey?: string }) => {
+    localStorage.setItem('weread-api-key', s.apiKey ?? '');
+  };
+  weRead.readApiKey = async () => localStorage.getItem('weread-api-key') || '';
 
   const annotations = api.annotations as Record<string, unknown>;
   annotations.onDiscussionWindowState = noopEvent;
