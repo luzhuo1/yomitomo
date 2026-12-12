@@ -1,0 +1,31 @@
+* { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+html, body { margin: 0; height: 100%; font-family: system-ui, "Noto Sans SC", sans-serif; background: #f4f1ea; color: #1f2937; }
+#app { display: flex; flex-direction: column; height: 100dvh; }
+.bar { display: flex; align-items: center; gap: 10px; padding: 10px 14px; background: #fffdf8; border-bottom: 1px solid #e5ded0; flex-wrap: wrap; }
+.title { font-size: 18px; font-weight: 600; }
+.title.grow { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.btn { border: 1px solid #d6cfbf; background: #fff; border-radius: 8px; padding: 8px 14px; font-size: 15px; cursor: pointer; }
+.btn.primary { background: #1d4ed8; color: #fff; border-color: #1d4ed8; }
+.btn.danger { color: #b91c1c; }
+.btn.active { background: #dbeafe; border-color: #1d4ed8; }
+.library { padding: 16px; overflow-y: auto; display: flex; flex-direction: column; gap: 12px; }
+.empty { color: #6b7280; font-size: 16px; line-height: 1.7; }
+.book-card { display: flex; align-items: center; gap: 12px; background: #fff; border: 1px solid #e5ded0; border-radius: 12px; padding: 16px; }
+.book-info { flex: 1; min-width: 0; }
+.book-title { font-size: 17px; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.book-meta { color: #6b7280; margin-top: 4px; font-size: 14px; }
+.ink-bar { display: flex; align-items: center; gap: 10px; padding: 8px 14px; background: #fffdf8; border-bottom: 1px solid #e5ded0; flex-wrap: wrap; }
+.swatch { width: 30px; height: 30px; border-radius: 50%; border: 2px solid transparent; cursor: pointer; }
+.swatch.active { border-color: #111827; transform: scale(1.12); }
+.width-sel { font-size: 15px; padding: 7px; border-radius: 8px; border: 1px solid #d6cfbf; }
+.hint { color: #9ca3af; font-size: 13px; }
+.page-label { font-variant-numeric: tabular-nums; min-width: 70px; text-align: center; }
+.scroller { flex: 1; overflow: auto; padding: 12px; display: flex; justify-content: center; align-items: flex-start; touch-action: pan-x pan-y; }
+.page-wrap { position: relative; background: #fff; box-shadow: 0 2px 16px rgba(0,0,0,.18); flex: none; }
+.pdf-canvas { display: block; }
+.text-layer { position: absolute; inset: 0; overflow: hidden; line-height: 1; }
+.text-layer span { position: absolute; white-space: pre; color: transparent; transform-origin: 0 0; }
+.text-layer ::selection { background: rgba(59,130,246,.35); }
+.hl-layer { position: absolute; inset: 0; pointer-events: none; }
+.hl-rect { position: absolute; border-radius: 2px; }
+.ink-canvas { position: absolute; inset: 0; touch-action: none; }

@@ -1,0 +1,7 @@
+<?xml version='1.0' encoding='utf-8'?>
+<resources>
+    <string name="app_name">Yomitomo</string>
+    <string name="title_activity_main">Yomitomo</string>
+    <string name="package_name">app.yomitomo.android</string>
+    <string name="custom_url_scheme">app.yomitomo.android</string>
+</resources>
