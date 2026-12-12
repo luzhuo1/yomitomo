@@ -1,0 +1,52 @@
+name: Build Android APK
+on:
+  workflow_dispatch:
+  push:
+    branches: [android]
+    paths:
+      - "apps/android/**"
+      - ".github/workflows/android.yml"
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: apps/android
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: apps/android/package-lock.json
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 21
+      - uses: gradle/actions/setup-gradle@v4
+      - run: npm ci
+      - run: npm run build
+      - run: npx cap sync android
+      - name: Generate placeholder images (binaries not in repo)
+        run: |
+          python3 - <<'PY'
+          import base64, os
+          png=base64.b64decode('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8Xw8AAwMCAO+ip1sAAAAASUVORK5CYII=')
+          for root,_,files in os.walk('android/app/src/main/res'):
+              for d in ['drawable','drawable-land-hdpi','drawable-land-mdpi','drawable-land-xhdpi','drawable-land-xxhdpi','drawable-land-xxxhdpi','drawable-port-hdpi','drawable-port-mdpi','drawable-port-xhdpi','drawable-port-xxhdpi','drawable-port-xxxhdpi','mipmap-hdpi','mipmap-mdpi','mipmap-xhdpi','mipmap-xxhdpi','mipmap-xxxhdpi']:
+                  os.makedirs(f'android/app/src/main/res/{d}',exist_ok=True)
+          for d in ['drawable','drawable-land-hdpi','drawable-land-mdpi','drawable-land-xhdpi','drawable-land-xxhdpi','drawable-land-xxxhdpi','drawable-port-hdpi','drawable-port-mdpi','drawable-port-xhdpi','drawable-port-xxhdpi','drawable-port-xxxhdpi']:
+              open(f'android/app/src/main/res/{d}/splash.png','wb').write(png)
+          for d in ['mipmap-hdpi','mipmap-mdpi','mipmap-xhdpi','mipmap-xxhdpi','mipmap-xxxhdpi']:
+              for f in ['ic_launcher.png','ic_launcher_foreground.png','ic_launcher_round.png']:
+                  open(f'android/app/src/main/res/{d}/{f}','wb').write(png)
+          PY
+      - name: Build debug APK
+        working-directory: apps/android/android
+        run: gradle assembleDebug
+      - uses: actions/upload-artifact@v4
+        with:
+          name: yomitomo-android-apk
+          path: apps/android/android/app/build/outputs/apk/debug/app-debug.apk
