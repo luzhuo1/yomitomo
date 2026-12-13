@@ -89,6 +89,8 @@ export interface CommentRecord {
   /** Highlight the thread hangs off; '' for a whole-book question. */
   highlightId: string;
   role: 'user' | 'assistant';
+  /** 'tutu' = 桥接通道的土土回复；缺省为模型助手。 */
+  author?: 'tutu';
   text: string;
   createdAt: number;
 }

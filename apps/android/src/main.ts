@@ -14,6 +14,7 @@ import {
   openTextBook, showSettings, showStats, showDistillations, showWeReadBook,
   renderDiscussion, trackReading,
 } from './features';
+import { startBridge } from './bridge';
 
 pdfjs.GlobalWorkerOptions.workerSrc = workerUrl;
 
@@ -655,4 +656,5 @@ function attachInk(ink: HTMLCanvasElement, cssW: number, cssH: number, dpr: numb
 }
 
 window.addEventListener('resize', () => { if (R) void loadPage(); });
+startBridge(); // 召唤土土桥接：已配置则连接并收取排队回复，未配置静默跳过
 void showLibrary();

@@ -20,6 +20,10 @@ import {
   loadWeReadKey, saveWeReadKey, testWeReadKey, syncWeRead,
   loadSyncState, loadWeReadStats, wereadOpenUrl,
 } from './weread';
+import {
+  loadBridge, saveBridge, bridgeConfigured, testBridge, startBridge,
+  askTutu, pendingFor, onBridgeState,
+} from './bridge';
 
 export const el = (tag: string, cls?: string, text?: string) => {
   const n = document.createElement(tag);
@@ -103,16 +107,31 @@ export async function renderDiscussion(container: HTMLElement, opts: DiscussionO
   const draw = async () => {
     thread.innerHTML = '';
     const comments = (await getComments(book.id)).filter((c) => c.highlightId === highlightId);
-    if (!comments.length) thread.append(el('p', 'empty', '还没有讨论。写一句，或点 @助手 提问。'));
+    const pending = pendingFor(book.id, highlightId);
+    if (!comments.length && !pending.length) {
+      thread.append(el('p', 'empty', '还没有讨论。写一句，或点 @助手 / @土土 提问。'));
+    }
     for (const c of comments) {
       const item = el('div', `comment ${c.role}`);
-      item.append(el('div', 'comment-role', c.role === 'assistant' ? `@${loadProvider().assistantName}` : '我'));
+      const who = c.role !== 'assistant' ? '我'
+        : c.author === 'tutu' ? '@土土' : `@${loadProvider().assistantName}`;
+      item.append(el('div', 'comment-role', who));
       item.append(el('div', 'comment-text', c.text));
+      thread.append(item);
+    }
+    for (const p of pending) {
+      const item = el('div', 'comment pending');
+      item.append(el('div', 'comment-role', '@土土'));
+      item.append(el('div', 'comment-text',
+        p.status === 'queued' ? '问题已排队，连上桥接后自动发出…' : '已召唤土土，等待回复…'));
       thread.append(item);
     }
     thread.scrollTop = thread.scrollHeight;
   };
   await draw();
+  const onBridgeEvent = () => { if (thread.isConnected) void draw(); };
+  window.addEventListener('yomitomo-bridge-reply', onBridgeEvent);
+  window.addEventListener('yomitomo-bridge-pending', onBridgeEvent);
 
   const input = document.createElement('textarea');
   input.className = 'text-input';
@@ -157,8 +176,35 @@ export async function renderDiscussion(container: HTMLElement, opts: DiscussionO
       ask.textContent = `@${loadProvider().assistantName} 提问`;
     }
   };
-  row.append(send, ask);
-  container.append(input, row);
+  const askTutuBtn = btn('@土土 提问');
+  askTutuBtn.onclick = async () => {
+    const question = input.value.trim() || '请解释这段话，并指出它在论证中的作用。';
+    if (!bridgeConfigured()) {
+      alert('先在书库「设置」的「召唤土土」里填 MQTT 地址、账号和通道');
+      return;
+    }
+    askTutuBtn.disabled = true;
+    try {
+      await putComment({ id: uid(), bookId: book.id, highlightId, role: 'user', text: question, createdAt: Date.now() });
+      input.value = '';
+      await askTutu({
+        bookId: book.id,
+        highlightId,
+        bookTitle: book.title,
+        quote: opts.quote || '（整本书）',
+        context: opts.context ? await opts.context() : undefined,
+        question,
+      });
+      await draw();
+    } catch (err) {
+      alert(err instanceof Error ? err.message : String(err));
+    } finally {
+      askTutuBtn.disabled = false;
+    }
+  };
+  row.append(send, ask, askTutuBtn);
+  container.append(input, row,
+    el('p', 'hint', '@助手 走模型 API 即时回复；@土土 经桥接异步回复，离线时问题排队，回复到达会提示。'));
 }
 
 function openPanel(app: HTMLElement, title: string): { panel: HTMLElement; body: HTMLElement } {
@@ -418,6 +464,47 @@ export async function showSettings(app: HTMLElement, onBack: () => void): Promis
   };
   aiRow.append(saveBtn, testBtn, modelsBtn);
   aiCard.append(aiRow, el('p', 'hint', '支持 DeepSeek、OpenAI、通义、Ollama 等 OpenAI 兼容端点。AI 只在你点「问 AI / @助手」时调用，阅读与批注不依赖它。'));
+
+  // 「召唤土土」桥接：MQTT over WebSocket 连用户自己的 EMQX，异步提问。
+  const b = loadBridge();
+  const bridgeCard = section('召唤土土（桥接通道）');
+  const mqttUrl = field(bridgeCard, 'MQTT 地址（WebSocket）', b.url, 'url', 'wss://你的EMQX地址:8084/mqtt');
+  const mqttUser = field(bridgeCard, 'MQTT 账号', b.username, 'text', '手机端账号');
+  const mqttPass = field(bridgeCard, 'MQTT 密码（只存本机）', b.password, 'password');
+  const mqttChannel = field(bridgeCard, '通道', b.channel, 'text', 'yomitomo-001');
+  const bridgeStatus = el('p', 'hint', bridgeConfigured() ? '桥接状态：…' : '未配置。填好后保存，批注讨论里就能 @土土。');
+  const readBridgeForm = () => ({
+    url: mqttUrl.value.trim(),
+    username: mqttUser.value.trim(),
+    password: mqttPass.value,
+    channel: mqttChannel.value.trim() || 'yomitomo-001',
+  });
+  const bridgeRow = el('div', 'btn-row');
+  const bridgeSave = btn('保存并连接', 'btn primary');
+  bridgeSave.onclick = () => {
+    saveBridge(readBridgeForm());
+    onBridgeState((text) => { bridgeStatus.textContent = `桥接状态：${text}`; });
+    startBridge();
+  };
+  const bridgeTest = btn('测试连接');
+  bridgeTest.onclick = async () => {
+    saveBridge(readBridgeForm());
+    bridgeTest.disabled = true;
+    bridgeStatus.textContent = '正在测试…';
+    try {
+      bridgeStatus.textContent = await testBridge();
+      startBridge();
+    } catch (err) {
+      bridgeStatus.textContent = `测试失败：${err instanceof Error ? err.message : String(err)}`;
+    }
+    bridgeTest.disabled = false;
+  };
+  bridgeRow.append(bridgeSave, bridgeTest);
+  bridgeCard.append(bridgeRow, bridgeStatus,
+    el('p', 'hint', '与班级大屏共用同一 EMQX 即可，账号用手机端那个。问题发到 yomitomo/{通道}/ask，土土回复到 yomitomo/{通道}/reply；只在你点 @土土 时外发原文与问题，离线排队。'));
+  if (bridgeConfigured()) {
+    onBridgeState((text) => { bridgeStatus.textContent = `桥接状态：${text}`; });
+  }
 
   // WeRead sync via official Gateway API with the user's own key.
   const wrCard = section('微信读书同步');
