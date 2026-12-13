@@ -43,6 +43,24 @@ export function scrollScreen(scroller: HTMLElement, dir: 1 | -1): boolean {
   return true;
 }
 
+export type ScreenTurnPlan =
+  | { kind: 'scroll' }
+  | { kind: 'cross'; carry: number };
+
+/**
+ * 规划一次整屏翻页（用户要求：下一屏可跨页，不要在页边界停住）。
+ * 当前页剩余可滚距离不足一屏时，不先滚到底等下一次点按，而是直接跨页：
+ * carry 是跨页后应在新页继续滚动的距离（新页顶部往下 carry，或新页底部
+ * 往上 carry），保证一次点按总位移正好一屏、内容连续不跳行。
+ */
+export function planScreenTurn(scroller: HTMLElement, dir: 1 | -1): ScreenTurnPlan {
+  const step = screenStep(scroller);
+  const max = Math.max(0, scroller.scrollHeight - scroller.clientHeight);
+  const remaining = dir > 0 ? max - scroller.scrollTop : scroller.scrollTop;
+  if (remaining >= step) return { kind: 'scroll' };
+  return { kind: 'cross', carry: Math.max(0, step - Math.max(0, remaining)) };
+}
+
 export interface PagingHandlers {
   next: () => void;
   prev: () => void;

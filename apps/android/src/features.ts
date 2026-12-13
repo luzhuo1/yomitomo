@@ -20,11 +20,15 @@ import {
   loadWeReadKey, saveWeReadKey, testWeReadKey, syncWeRead,
   loadSyncState, loadWeReadStats, wereadOpenUrl,
 } from './weread';
-import { attachPagingKeys, scrollScreen, penPageTurnEnabled, setPenPageTurnEnabled } from './paging';
+import { attachPagingKeys, scrollScreen, planScreenTurn, penPageTurnEnabled, setPenPageTurnEnabled } from './paging';
 import {
   loadBridge, saveBridge, bridgeConfigured, testBridge, startBridge,
   askTutu, pendingFor, onBridgeState,
 } from './bridge';
+import {
+  pageWithSidebar, readerHeader, floatingToolbar, toolBtn, toolSep,
+  attachSelectionMenu, type NavHandlers,
+} from './shell';
 
 export const el = (tag: string, cls?: string, text?: string) => {
   const n = document.createElement(tag);
@@ -239,26 +243,63 @@ export async function openTextBook(app: HTMLElement, bookId: string, onBack: () 
   let detachPaging: (() => void) | null = null;
 
   app.innerHTML = '';
-  const header = el('header', 'bar reader-bar');
-  const back = btn('← 书库');
-  back.onclick = () => { tracker.stop(); detachPaging?.(); epub?.dispose(); onBack(); };
-  const title = el('div', 'title grow', book.title);
-  const tocBtn = btn('目录');
-  const notesBtn = btn('批注');
-  const fontOut = btn('A－');
-  const fontIn = btn('A＋');
-  header.append(back, title, tocBtn, notesBtn, fontOut, fontIn);
+  app.classList.remove('has-sidebar');
+  // 原版阅读器：顶栏 ← 阅读库 + 居中书名 + 底部进度；悬浮胶囊工具栏
+  // 目录 | 批注 | 上一屏 章节 下一屏 | 字号。划线走选字浮动菜单。
+  let detachSelection: (() => void) | null = null;
+  const closeReader = () => {
+    tracker.stop(); detachPaging?.(); detachSelection?.();
+    epub?.dispose(); onBack();
+  };
+  const { header, updateProgress } = readerHeader({
+    title: book.title,
+    meta: book.author || undefined,
+    onBack: closeReader,
+    progress: () => (chapter + 1) / Math.max(1, chapters.length),
+  });
   app.append(header);
-
-  const tools = el('div', 'ink-bar');
-  const hlBtn = btn('划线选中文字', 'btn primary');
-  const askBtn = btn('问 AI');
-  const prevBtn = btn('上一屏');
-  const nextBtn = btn('下一屏');
-  const chapterLabel = el('span', 'page-label grow');
-  tools.append(hlBtn, askBtn, prevBtn, chapterLabel, nextBtn,
-    el('span', 'hint', '点下半屏下一屏 · 点上半屏上一屏 · 长按选字后划线/提问'));
-  app.append(tools);
+  const tocBtn = toolBtn('☰ 目录', '目录', () => undefined);
+  const notesBtn = toolBtn('✎ 批注', '批注卡轨', () => {
+    document.getElementById('annotation-rail')?.classList.toggle('is-open');
+    void refreshRail();
+  });
+  const prevBtn = toolBtn('↑', '上一屏', () => void screenTurn(-1));
+  const chapterLabel = el('span', 'tool-value');
+  const nextBtn = toolBtn('↓', '下一屏', () => void screenTurn(1));
+  const fontOut = toolBtn('A－', '减小字号', () => undefined);
+  const fontIn = toolBtn('A＋', '增大字号', () => undefined);
+  const bar = floatingToolbar();
+  bar.append(tocBtn, toolSep(), notesBtn, toolSep(), prevBtn, chapterLabel, nextBtn,
+    toolSep(), fontOut, fontIn);
+  app.append(bar);
+  const rail = el('aside', 'annotation-rail');
+  rail.id = 'annotation-rail';
+  app.append(rail);
+  async function refreshRail() {
+    rail.innerHTML = '';
+    rail.append(el('div', 'rail-title', '批注'));
+    const highlights = await getBookHighlights(book.id);
+    if (!highlights.length) {
+      rail.append(el('p', 'empty', '还没有划线。长按选字后在浮动菜单点「划线」。'));
+      return;
+    }
+    highlights.forEach((h, i) => {
+      const card = el('div', 'rail-card');
+      card.append(
+        el('div', 'rail-card-head',
+          `${i + 1} · ${book.format === 'epub' ? `第 ${h.page + 1} 章` : '正文'}`),
+        el('div', 'note-quote', h.thought || h.text),
+      );
+      if (h.thought) card.append(el('div', 'rail-card-quote', h.text));
+      card.append(el('div', 'rail-card-foot', '进入讨论区 →'));
+      card.onclick = async () => {
+        if (h.page !== chapter) await gotoChapter(h.page);
+        await showHighlightPanel(h);
+      };
+      rail.append(card);
+    });
+  }
+  void refreshRail();
 
   const scroller = el('main', 'text-scroller');
   const content = el('article', 'text-reader');
@@ -281,6 +322,7 @@ export async function openTextBook(app: HTMLElement, bookId: string, onBack: () 
 
   async function renderChapter(restoreScroll = false) {
     chapterLabel.textContent = `${chapter + 1} / ${chapters.length} · ${chapters[chapter].title}`;
+    updateProgress();
     content.style.fontSize = `${fontSize}px`;
     content.innerHTML = epub
       ? await epub.chapterHtml(chapter)
@@ -315,16 +357,40 @@ export async function openTextBook(app: HTMLElement, bookId: string, onBack: () 
     tracker.pageTurned();
     await renderChapter();
   }
-  // 整屏翻页：章内先滚一屏（留重叠行），到章末/章首再跨章。
+  // 整屏翻页，下一屏可跨章：本章剩余不足一屏时一次点按直接跨章并在
+  // 新章继续滚完这一屏（carry），不在章边界停住；上一屏同理。
+  let turning = false;
   async function screenTurn(dir: 1 | -1) {
-    if (scrollScreen(scroller, dir)) { tracker.pageTurned(); return; }
+    if (turning) return;
+    const plan = planScreenTurn(scroller, dir);
+    if (plan.kind === 'scroll') {
+      scrollScreen(scroller, dir);
+      tracker.pageTurned();
+      return;
+    }
     const target = chapter + dir;
-    if (target < 0 || target >= chapters.length) return;
-    chapter = target;
-    tracker.pageTurned();
-    await renderChapter();
-    if (dir < 0) scroller.scrollTop = scroller.scrollHeight - scroller.clientHeight;
-    saveProgress();
+    if (target < 0 || target >= chapters.length) {
+      scrollScreen(scroller, dir);
+      return;
+    }
+    turning = true;
+    try {
+      chapter = target;
+      tracker.pageTurned();
+      await renderChapter();
+      const max = Math.max(0, scroller.scrollHeight - scroller.clientHeight);
+      const start = dir < 0 ? max : 0;
+      const end = dir < 0 ? Math.max(0, max - plan.carry) : Math.min(max, plan.carry);
+      scroller.scrollTop = start;
+      if (end !== start) scroller.scrollTo({ top: end, behavior: 'smooth' });
+      // 按实际落点保存进度（章 + 章内滚动比例）。
+      book.lastPage = chapter + 1;
+      book.lastScroll = max > 0 ? end / max : 0;
+      book.updatedAt = Date.now();
+      void putBook(book);
+    } finally {
+      turning = false;
+    }
   }
   prevBtn.onclick = () => void screenTurn(-1);
   nextBtn.onclick = () => void screenTurn(1);
@@ -380,24 +446,6 @@ export async function openTextBook(app: HTMLElement, bookId: string, onBack: () 
     body.append(del);
   }
 
-  notesBtn.onclick = async () => {
-    const { body } = openPanel(app, '全部批注');
-    const highlights = await getBookHighlights(book.id);
-    if (!highlights.length) body.append(el('p', 'empty', '还没有划线。长按选字后点「划线选中文字」。'));
-    for (const h of highlights) {
-      const item = el('div', 'note-item');
-      item.append(el('div', 'note-quote', h.text));
-      if (h.thought) item.append(el('div', 'note-thought', h.thought));
-      item.append(el('div', 'book-meta',
-        `${book.format === 'epub' ? `第 ${h.page + 1} 章` : '正文'} · ${new Date(h.createdAt).toLocaleString()}`));
-      item.onclick = async () => {
-        if (h.page !== chapter) await gotoChapter(h.page);
-        await showHighlightPanel(h);
-      };
-      body.append(item);
-    }
-  };
-
   const selectionQuote = (): { quote: string; prefix: string; suffix: string } | null => {
     const sel = window.getSelection();
     if (!sel || sel.isCollapsed) return null;
@@ -412,9 +460,10 @@ export async function openTextBook(app: HTMLElement, bookId: string, onBack: () 
     };
   };
 
-  hlBtn.onclick = async () => {
+  // 选字浮动菜单（原版：复制/划线/记录想法/问一下）。
+  const saveHighlight = async (): Promise<Highlight | null> => {
     const anchor = selectionQuote();
-    if (!anchor) { alert('先长按选中文字，再点划线。'); return; }
+    if (!anchor) return null;
     const highlight: Highlight = {
       id: uid(), bookId: book.id, page: chapter, text: anchor.quote,
       color: 'rgba(250,204,21,0.55)', rects: [], anchor, createdAt: Date.now(),
@@ -422,36 +471,59 @@ export async function openTextBook(app: HTMLElement, bookId: string, onBack: () 
     await putHighlight(highlight);
     window.getSelection()?.removeAllRanges();
     await renderChapter(true);
-    await showHighlightPanel(highlight);
+    void refreshRail();
+    return highlight;
   };
-
-  askBtn.onclick = async () => {
-    const anchor = selectionQuote();
-    const { body } = openPanel(app, '问 AI');
-    await renderDiscussion(body, {
-      book, highlight: null, quote: anchor?.quote ?? '',
-      context: async () => (epub ? epub.chapterText(chapter) : (content.textContent ?? '')),
-    });
-  };
+  detachSelection = attachSelectionMenu(app, {
+    highlight: () => void saveHighlight(),
+    thought: () => void (async () => {
+      const h = await saveHighlight();
+      if (h) await showHighlightPanel(h);
+    })(),
+    ask: () => void (async () => {
+      const anchor = selectionQuote();
+      const { body } = openPanel(app, '问一下');
+      await renderDiscussion(body, {
+        book, highlight: null, quote: anchor?.quote ?? '',
+        context: async () => (epub ? epub.chapterText(chapter) : (content.textContent ?? '')),
+      });
+    })(),
+  });
 
   await renderChapter(true);
 }
 
 // ---------------------------------------------------------------- settings
-export async function showSettings(app: HTMLElement, onBack: () => void): Promise<void> {
-  app.innerHTML = '';
-  const header = el('header', 'bar');
-  const back = btn('← 书库');
-  back.onclick = onBack;
-  header.append(back, el('div', 'title', '设置'));
-  app.append(header);
+export async function showSettings(app: HTMLElement, nav: NavHandlers): Promise<void> {
+  const content = pageWithSidebar(app, 'settings', nav);
+  // 原版设置：左侧分类栏 + 右侧表单页，面包屑「设置 / 分类」。
+  const layout = el('div', 'settings-layout');
+  const catNav = el('nav', 'settings-cats');
   const main = el('main', 'library settings');
-  app.append(main);
-
-  const section = (title: string) => {
+  layout.append(catNav, main);
+  content.append(layout);
+  const cats = ['通用', '模型与路由', '数据来源', '数据管理', '关于'];
+  const catPanes = new Map<string, HTMLElement>();
+  const catBtns = new Map<string, HTMLButtonElement>();
+  for (const cat of cats) {
+    const pane = el('div', 'settings-pane');
+    pane.hidden = cat !== '通用';
+    pane.append(el('div', 'breadcrumb', `设置 / ${cat}`));
+    main.append(pane);
+    catPanes.set(cat, pane);
+    const b = btn(cat, 'settings-cat');
+    if (cat === '通用') b.classList.add('is-active');
+    b.onclick = () => {
+      for (const [k, p] of catPanes) p.hidden = k !== cat;
+      for (const [k, bb] of catBtns) bb.classList.toggle('is-active', k === cat);
+    };
+    catBtns.set(cat, b);
+    catNav.append(b);
+  }
+  const section = (title: string, cat = '通用') => {
     const s = el('section', 'settings-card');
     s.append(el('h2', 'settings-title', title));
-    main.append(s);
+    catPanes.get(cat)!.append(s);
     return s;
   };
   const field = (parent: HTMLElement, label: string, value: string, type = 'text', placeholder = '') => {
@@ -478,7 +550,7 @@ export async function showSettings(app: HTMLElement, onBack: () => void): Promis
 
   // AI provider
   const p = loadProvider();
-  const aiCard = section('AI 助手（OpenAI 兼容接口）');
+  const aiCard = section('AI 助手（OpenAI 兼容接口）', '模型与路由');
   const baseUrl = field(aiCard, '接口地址 baseURL', p.baseUrl, 'url', 'https://api.deepseek.com/v1');
   const apiKey = field(aiCard, 'API key（只存本机）', p.apiKey, 'password');
   const model = field(aiCard, '模型', p.model, 'text', 'deepseek-chat');
@@ -514,7 +586,7 @@ export async function showSettings(app: HTMLElement, onBack: () => void): Promis
 
   // 「召唤土土」桥接：GitHub Issues 中转（不占 EMQX 额度），异步提问。
   const b = loadBridge();
-  const bridgeCard = section('召唤土土（GitHub 中转）');
+  const bridgeCard = section('召唤土土（GitHub 中转）', '模型与路由');
   const ghRepo = field(bridgeCard, 'GitHub 仓库（owner/repo）', b.repo, 'text', 'luzhuo1/yomitomo');
   const ghToken = field(bridgeCard, 'GitHub Token（只存本机，不进备份）', b.token, 'password', 'github_pat_…');
   const bridgeStatus = el('p', 'hint', bridgeConfigured() ? '桥接状态：…' : '未配置。填好后保存，批注讨论里就能 @土土。');
@@ -550,7 +622,7 @@ export async function showSettings(app: HTMLElement, onBack: () => void): Promis
   }
 
   // WeRead sync via official Gateway API with the user's own key.
-  const wrCard = section('微信读书同步');
+  const wrCard = section('微信读书同步', '数据来源');
   const wrKey = field(wrCard, '微信读书 API Key（wrk- 开头，只存本机，不进备份）',
     loadWeReadKey(), 'password', 'wrk-…');
   const wrStatus = el('p', 'hint');
@@ -615,9 +687,9 @@ export async function showSettings(app: HTMLElement, onBack: () => void): Promis
     el('p', 'hint', '同步把微信读书书架、划线、想法和阅读时长拉到本机书库（增量同步，无变化的书跳过）；只在你点同步时联网，Key 不经过 Yomitomo 服务端。'));
 
   // Reading memory: keyword search now, embedding later
-  const memCard = section('阅读记忆检索');
-  memCard.append(el('p', 'hint', '本地 embedding 语义检索待原型验证（300M 模型在平板 WebView 的性能/发热）；现在先用关键词检索划线与蒸馏，无 AI 也可用。'));
-  const searchInput = field(memCard, '关键词', '', 'search', '搜划线、想法、蒸馏…');
+  const memCard = section('阅读记忆检索', '数据管理');
+  memCard.append(el('p', 'hint', '本地 embedding 语义检索待原型验证（300M 模型在平板 WebView 的性能/发热）；现在先用关键词检索划线与沉淀，无 AI 也可用。'));
+  const searchInput = field(memCard, '关键词', '', 'search', '搜划线、想法、沉淀…');
   const searchBtn = btn('搜索', 'btn primary');
   const results = el('div', 'search-results');
   searchBtn.onclick = async () => {
@@ -644,7 +716,7 @@ export async function showSettings(app: HTMLElement, onBack: () => void): Promis
         found++;
         const item = el('div', 'note-item');
         item.append(el('div', 'note-quote', d.title), el('div', 'note-thought', d.body.slice(0, 200)));
-        item.append(el('div', 'book-meta', '蒸馏卡片'));
+        item.append(el('div', 'book-meta', '沉淀卡片'));
         results.append(item);
       }
     }
@@ -653,7 +725,7 @@ export async function showSettings(app: HTMLElement, onBack: () => void): Promis
   memCard.append(searchBtn, results);
 
   // Backup
-  const backupCard = section('备份与恢复');
+  const backupCard = section('备份与恢复', '数据管理');
   const includeLabel = el('label', 'check-row');
   const includeFiles = document.createElement('input');
   includeFiles.type = 'checkbox';
@@ -691,19 +763,19 @@ export async function showSettings(app: HTMLElement, onBack: () => void): Promis
   };
   backupRow.append(exportBtn, importBtn, importInput);
   backupCard.append(includeLabel, backupRow,
-    el('p', 'hint', '备份含书库、划线、想法、讨论、笔迹、蒸馏与统计；不含 API key。与桌面版互通靠备份文件，无实时同步。'));
+    el('p', 'hint', '备份含书库、划线、想法、讨论、笔迹、沉淀与统计；不含 API key。与桌面版互通靠备份文件，无实时同步。'));
+  const aboutCard = section('关于', '关于');
+  aboutCard.append(el('p', 'hint',
+    'Yomitomo 安卓平板版，本地优先的 AI 伴读。阅读、划线、想法与沉淀都存在本机；AI 只在你显式提问时调用。'));
 }
 
 // ------------------------------------------------------------------- stats
-export async function showStats(app: HTMLElement, onBack: () => void): Promise<void> {
-  app.innerHTML = '';
-  const header = el('header', 'bar');
-  const back = btn('← 书库');
-  back.onclick = onBack;
-  header.append(back, el('div', 'title', '阅读统计'));
-  app.append(header);
+export async function showStats(app: HTMLElement, nav: NavHandlers): Promise<void> {
+  const content = pageWithSidebar(app, 'stats', nav);
   const main = el('main', 'library');
-  app.append(main);
+  content.append(main);
+  main.append(el('h1', 'page-title', '统计'),
+    el('p', 'hint', '本地阅读与微信读书的活动记录。'));
 
   const [stats, books, highlights, distillations] = await Promise.all([
     listStats(), listBooks(), getAllHighlights(), listDistillations(),
@@ -720,7 +792,7 @@ export async function showStats(app: HTMLElement, onBack: () => void): Promise<v
   for (const [label, value] of [
     ['今日阅读', fmt(todaySec)], ['累计阅读', fmt(totalSec)],
     ['翻页/翻章', `${totalPages}`], ['划线', `${highlights.length}`],
-    ['蒸馏卡片', `${distillations.length}`], ['书库', `${books.length} 本`],
+    ['沉淀', `${distillations.length}`], ['书库', `${books.length} 本`],
   ] as const) {
     const card = el('div', 'stat-card');
     card.append(el('div', 'stat-value', value), el('div', 'book-meta', label));
@@ -766,22 +838,43 @@ export async function showStats(app: HTMLElement, onBack: () => void): Promise<v
 }
 
 // ------------------------------------------------------------ distillations
-export async function showDistillations(app: HTMLElement, onBack: () => void): Promise<void> {
-  app.innerHTML = '';
-  const header = el('header', 'bar');
-  const back = btn('← 书库');
-  back.onclick = onBack;
-  const create = btn('新建蒸馏', 'btn primary');
-  header.append(back, el('div', 'title grow', '蒸馏'), create);
-  app.append(header);
+export async function showMemory(app: HTMLElement, nav: NavHandlers): Promise<void> {
+  const content = pageWithSidebar(app, 'memory', nav);
   const main = el('main', 'library');
-  app.append(main);
+  content.append(main);
+  // 原版阅读记忆：页头 + 分段页签 沉淀 / 问书库 / 重新审视。
+  main.append(el('h1', 'page-title', '阅读记忆'));
+  const tabs = el('div', 'segmented');
+  const tabBtns = new Map<string, HTMLButtonElement>();
+  const panes = new Map<string, HTMLElement>();
+  for (const name of ['沉淀', '问书库', '重新审视']) {
+    const b = btn(name, 'segment');
+    if (name === '沉淀') b.classList.add('is-active');
+    b.onclick = () => {
+      for (const [k, p] of panes) p.hidden = k !== name;
+      for (const [k, bb] of tabBtns) bb.classList.toggle('is-active', k === name);
+    };
+    tabBtns.set(name, b);
+    tabs.append(b);
+    const pane = el('div', 'tab-pane');
+    pane.hidden = name !== '沉淀';
+    panes.set(name, pane);
+  }
+  main.append(tabs);
+  const distillPane = panes.get('沉淀')!;
+  const create = btn('新建沉淀', 'btn primary');
+  distillPane.append(create);
+  main.append(distillPane, panes.get('问书库')!, panes.get('重新审视')!);
+  const listHost = el('div', 'distill-list');
+  distillPane.append(listHost);
+  void renderAskLibrary(panes.get('问书库')!);
+  void renderReview(panes.get('重新审视')!);
 
   const draw = async () => {
-    main.innerHTML = '';
+    listHost.innerHTML = '';
     const list = await listDistillations();
     if (!list.length) {
-      main.append(el('p', 'empty', '还没有蒸馏卡片。点「新建蒸馏」，把一本书的划线与想法聚合沉淀下来。'));
+      listHost.append(el('p', 'empty', '还没有沉淀。点「新建沉淀」，把一本书的划线与想法聚合沉淀下来。'));
       return;
     }
     for (const d of list) {
@@ -799,15 +892,15 @@ export async function showDistillations(app: HTMLElement, onBack: () => void): P
       );
       const del = btn('删除', 'btn danger');
       del.onclick = async () => {
-        if (confirm(`删除蒸馏「${d.title}」？`)) { await deleteDistillation(d.id); await draw(); }
+        if (confirm(`删除沉淀「${d.title}」？`)) { await deleteDistillation(d.id); await draw(); }
       };
       card.append(info, edit, exp, del);
-      main.append(card);
+      listHost.append(card);
     }
   };
 
   async function editDistillation(existing: Distillation | null, seed?: Partial<Distillation>) {
-    const { body } = openPanel(app, existing ? '编辑蒸馏' : '新建蒸馏');
+    const { body } = openPanel(app, existing ? '编辑沉淀' : '新建沉淀');
     body.append(el('div', 'field-label', '标题'));
     const titleInput = document.createElement('input');
     titleInput.className = 'text-input';
@@ -824,7 +917,7 @@ export async function showDistillations(app: HTMLElement, onBack: () => void): P
       const now = Date.now();
       await putDistillation({
         id: existing?.id ?? uid(),
-        title: titleInput.value.trim() || '未命名蒸馏',
+        title: titleInput.value.trim() || '未命名沉淀',
         body: bodyInput.value,
         sourceBookId: existing?.sourceBookId ?? seed?.sourceBookId ?? '',
         sourceTitle: existing?.sourceTitle ?? seed?.sourceTitle ?? '',
@@ -858,7 +951,7 @@ export async function showDistillations(app: HTMLElement, onBack: () => void): P
       const hs = await getBookHighlights(b.id);
       if (hs.length) withHighlights.push({ book: b, highlights: hs });
     }
-    if (!withHighlights.length) { alert('先在某本书里划几条线，再来蒸馏。'); return; }
+    if (!withHighlights.length) { alert('先在某本书里划几条线，再来沉淀。'); return; }
     const { body } = openPanel(app, '选择来源');
     for (const { book, highlights } of withHighlights) {
       body.append(el('div', 'field-label', `《${book.title}》（${highlights.length} 条划线）`));
@@ -872,7 +965,7 @@ export async function showDistillations(app: HTMLElement, onBack: () => void): P
         body.append(label);
         checks.push({ h, box });
       }
-      const go = btn(`用选中的 ${highlights.length} 条生成蒸馏`, 'btn primary');
+      const go = btn(`用选中的 ${highlights.length} 条生成沉淀`, 'btn primary');
       go.onclick = () => {
         const picked = checks.filter((c) => c.box.checked).map((c) => c.h);
         if (!picked.length) { alert('至少选一条'); return; }
@@ -880,7 +973,7 @@ export async function showDistillations(app: HTMLElement, onBack: () => void): P
           `> ${h.text}${h.thought ? `\n\n我的想法：${h.thought}` : ''}`).join('\n\n---\n\n');
         app.querySelector('.panel')?.remove();
         void editDistillation(null, {
-          title: `《${book.title}》蒸馏`,
+          title: `《${book.title}》沉淀`,
           body: seedBody,
           sourceBookId: book.id,
           sourceTitle: book.title,
@@ -894,6 +987,110 @@ export async function showDistillations(app: HTMLElement, onBack: () => void): P
   await draw();
 }
 
+// ------------------------------------------------------------- agents
+/** 原版助手页：陪你思考的人。安卓版两位：模型助手 + 土土（桥接）。 */
+export async function showAgents(app: HTMLElement, nav: NavHandlers): Promise<void> {
+  const content = pageWithSidebar(app, 'agents', nav);
+  const main = el('main', 'library');
+  content.append(main);
+  main.append(el('h1', 'page-title', '今天陪你思考的人'),
+    el('p', 'hint', '在批注讨论里 @他们提问；阅读与划线不依赖助手。'));
+  const p = loadProvider();
+  const cards = el('div', 'agent-cards');
+  const card = (name: string, desc: string, status: string) => {
+    const c = el('div', 'agent-card');
+    c.append(el('div', 'agent-avatar', name.slice(0, 1)),
+      el('div', 'agent-name', name),
+      el('p', 'hint', desc),
+      el('div', 'book-meta', status));
+    const go = btn('去配置');
+    go.onclick = nav.settings;
+    c.append(go);
+    cards.append(c);
+  };
+  card(p.assistantName || '助手', '模型 API 即时回复，选中文字点「问一下」或讨论里 @它。',
+    providerConfigured() ? `已配置 · ${p.model}` : '未配置模型');
+  card('土土', '经 GitHub 中转异步回复，讨论里 @土土，回复自动写回批注。',
+    bridgeConfigured() ? '已配置桥接' : '未配置桥接');
+  main.append(cards);
+}
+
+/** 阅读记忆「问书库」：关键词检索划线/想法/沉淀（语义检索待原型）。 */
+async function renderAskLibrary(pane: HTMLElement): Promise<void> {
+  pane.append(el('p', 'hint', '搜你保存过的划线、想法和沉淀。'));
+  const input = document.createElement('input');
+  input.className = 'text-input';
+  input.type = 'search';
+  input.placeholder = '搜索你的思考…';
+  const go = btn('搜索', 'btn primary');
+  const results = el('div', 'search-results');
+  go.onclick = async () => {
+    const q = input.value.trim();
+    results.innerHTML = '';
+    if (!q) return;
+    const [highlights, distillations, books] = await Promise.all([
+      getAllHighlights(), listDistillations(), listBooks(),
+    ]);
+    const titleOf = (id: string) => books.find((b) => b.id === id)?.title ?? '已删除的书';
+    let found = 0;
+    for (const h of highlights) {
+      if (h.text.includes(q) || h.thought?.includes(q)) {
+        found++;
+        const item = el('div', 'note-item');
+        item.append(el('div', 'note-quote', h.text));
+        if (h.thought) item.append(el('div', 'note-thought', h.thought));
+        item.append(el('div', 'book-meta', `《${titleOf(h.bookId)}》`));
+        results.append(item);
+      }
+    }
+    for (const d of distillations) {
+      if (d.title.includes(q) || d.body.includes(q)) {
+        found++;
+        const item = el('div', 'note-item');
+        item.append(el('div', 'note-quote', d.title),
+          el('div', 'note-thought', d.body.slice(0, 200)));
+        item.append(el('div', 'book-meta', '沉淀'));
+        results.append(item);
+      }
+    }
+    if (!found) results.append(el('p', 'empty', '没找到。'));
+  };
+  pane.append(input, go, results);
+}
+
+/** 阅读记忆「重新审视」：随机一条旧划线，先写当前判断再看旧想法。 */
+async function renderReview(pane: HTMLElement): Promise<void> {
+  const draw = async () => {
+    pane.innerHTML = '';
+    const [highlights, books] = await Promise.all([getAllHighlights(), listBooks()]);
+    if (!highlights.length) {
+      pane.append(el('p', 'empty', '还没有划线可复审。先去读几页、划几条线。'));
+      return;
+    }
+    const h = highlights[Math.floor(Math.random() * highlights.length)];
+    const title = books.find((b) => b.id === h.bookId)?.title ?? '';
+    pane.append(el('p', 'hint', '先写下你现在的判断，再看当时的想法。'));
+    const card = el('div', 'note-item');
+    card.append(el('div', 'note-quote', h.text),
+      el('div', 'book-meta', `《${title}》· ${new Date(h.createdAt).toLocaleDateString()}`));
+    pane.append(card);
+    const input = document.createElement('textarea');
+    input.className = 'text-input';
+    input.rows = 3;
+    input.placeholder = '我现在的判断…';
+    const reveal = btn('看当时的想法', 'btn primary');
+    const next = btn('换一条');
+    next.onclick = () => void draw();
+    reveal.onclick = () => {
+      reveal.remove();
+      pane.append(el('div', 'note-thought',
+        h.thought ? `当时的想法：${h.thought}` : '当时没有写想法。'));
+    };
+    pane.append(input, reveal, next);
+  };
+  await draw();
+}
+
 // ---------------------------------------------------------- weread book
 /** Remote WeRead book: no local file, so show intro/progress/annotations
  * and jump to the WeRead app for actual reading. */
@@ -902,15 +1099,21 @@ export async function showWeReadBook(app: HTMLElement, bookId: string, onBack: (
   if (!book?.weread) { onBack(); return; }
   const meta = book.weread;
   app.innerHTML = '';
-  const header = el('header', 'bar reader-bar');
-  const back = btn('← 书库');
-  back.onclick = onBack;
+  app.classList.remove('has-sidebar');
+  const { header } = readerHeader({
+    title: book.title,
+    meta: book.author || undefined,
+    onBack,
+    progress: () => (meta.readingProgress ?? 0) / 100,
+  });
+  app.append(header);
+  const actions = el('div', 'library-toolbar');
   const openApp = btn('在微信读书打开', 'btn primary');
   openApp.onclick = () => { window.location.href = wereadOpenUrl(meta.bookId); };
   const openWeb = btn('网页版');
   openWeb.onclick = () => window.open('https://weread.qq.com', '_blank');
-  header.append(back, el('div', 'title grow', book.title), openApp, openWeb);
-  app.append(header);
+  actions.append(openApp, openWeb);
+  app.append(actions);
 
   const main = el('main', 'library');
   app.append(main);
