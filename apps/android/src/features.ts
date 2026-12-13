@@ -20,6 +20,7 @@ import {
   loadWeReadKey, saveWeReadKey, testWeReadKey, syncWeRead,
   loadSyncState, loadWeReadStats, wereadOpenUrl,
 } from './weread';
+import { attachPagingKeys, scrollScreen, penPageTurnEnabled, setPenPageTurnEnabled } from './paging';
 import {
   loadBridge, saveBridge, bridgeConfigured, testBridge, startBridge,
   askTutu, pendingFor, onBridgeState,
@@ -235,11 +236,12 @@ export async function openTextBook(app: HTMLElement, bookId: string, onBack: () 
   let chapter = Math.min(Math.max(0, book.lastPage - 1), chapters.length - 1);
   let fontSize = Number(localStorage.getItem('reader-font') || 19);
   const tracker = trackReading(book.id);
+  let detachPaging: (() => void) | null = null;
 
   app.innerHTML = '';
   const header = el('header', 'bar reader-bar');
   const back = btn('← 书库');
-  back.onclick = () => { tracker.stop(); epub?.dispose(); onBack(); };
+  back.onclick = () => { tracker.stop(); detachPaging?.(); epub?.dispose(); onBack(); };
   const title = el('div', 'title grow', book.title);
   const tocBtn = btn('目录');
   const notesBtn = btn('批注');
@@ -251,11 +253,11 @@ export async function openTextBook(app: HTMLElement, bookId: string, onBack: () 
   const tools = el('div', 'ink-bar');
   const hlBtn = btn('划线选中文字', 'btn primary');
   const askBtn = btn('问 AI');
-  const prevBtn = btn('上一章');
-  const nextBtn = btn('下一章');
+  const prevBtn = btn('上一屏');
+  const nextBtn = btn('下一屏');
   const chapterLabel = el('span', 'page-label grow');
   tools.append(hlBtn, askBtn, prevBtn, chapterLabel, nextBtn,
-    el('span', 'hint', '长按选字后划线/提问；手写笔迹仅 PDF'));
+    el('span', 'hint', '点下半屏下一屏 · 点上半屏上一屏 · 长按选字后划线/提问'));
   app.append(tools);
 
   const scroller = el('main', 'text-scroller');
@@ -313,8 +315,42 @@ export async function openTextBook(app: HTMLElement, bookId: string, onBack: () 
     tracker.pageTurned();
     await renderChapter();
   }
-  prevBtn.onclick = () => void gotoChapter(chapter - 1);
-  nextBtn.onclick = () => void gotoChapter(chapter + 1);
+  // 整屏翻页：章内先滚一屏（留重叠行），到章末/章首再跨章。
+  async function screenTurn(dir: 1 | -1) {
+    if (scrollScreen(scroller, dir)) { tracker.pageTurned(); return; }
+    const target = chapter + dir;
+    if (target < 0 || target >= chapters.length) return;
+    chapter = target;
+    tracker.pageTurned();
+    await renderChapter();
+    if (dir < 0) scroller.scrollTop = scroller.scrollHeight - scroller.clientHeight;
+    saveProgress();
+  }
+  prevBtn.onclick = () => void screenTurn(-1);
+  nextBtn.onclick = () => void screenTurn(1);
+  detachPaging = attachPagingKeys({
+    next: () => void screenTurn(1),
+    prev: () => void screenTurn(-1),
+    enabled: () => !app.querySelector('.panel')
+      && (window.getSelection()?.isCollapsed ?? true),
+  });
+  // 点按翻屏，滑动不翻页：只认短促、无位移的触摸点按；长按选字
+  // （时长超限或有选区）不触发。原生滑动滚动由 CSS touch-action 关闭。
+  let tapStart: { id: number; x: number; y: number; t: number } | null = null;
+  scroller.addEventListener('pointerdown', (e) => {
+    if (e.pointerType !== 'touch') return;
+    tapStart = { id: e.pointerId, x: e.clientX, y: e.clientY, t: e.timeStamp };
+  });
+  scroller.addEventListener('pointerup', (e) => {
+    if (e.pointerType !== 'touch' || !tapStart || e.pointerId !== tapStart.id) return;
+    const moved = Math.abs(e.clientX - tapStart.x) > 12 || Math.abs(e.clientY - tapStart.y) > 12;
+    const held = e.timeStamp - tapStart.t >= 400;
+    tapStart = null;
+    if (moved || held || app.querySelector('.panel')) return;
+    if (!(window.getSelection()?.isCollapsed ?? true)) return;
+    const rect = scroller.getBoundingClientRect();
+    void screenTurn(e.clientY - rect.top < rect.height / 2 ? -1 : 1);
+  });
   fontOut.onclick = () => { fontSize = Math.max(14, fontSize - 1); localStorage.setItem('reader-font', String(fontSize)); content.style.fontSize = `${fontSize}px`; };
   fontIn.onclick = () => { fontSize = Math.min(30, fontSize + 1); localStorage.setItem('reader-font', String(fontSize)); content.style.fontSize = `${fontSize}px`; };
 
@@ -428,6 +464,17 @@ export async function showSettings(app: HTMLElement, onBack: () => void): Promis
     parent.append(input);
     return input;
   };
+
+  // 阅读与翻页：整屏点按翻页 + 手写笔快捷键翻屏开关
+  const readCard = section('阅读与翻页');
+  const penLabel = el('label', 'check-row');
+  const penBox = document.createElement('input');
+  penBox.type = 'checkbox';
+  penBox.checked = penPageTurnEnabled();
+  penBox.onchange = () => setPenPageTurnEnabled(penBox.checked);
+  penLabel.append(penBox, document.createTextNode('手写笔快捷键翻屏（短按下一屏，长按上一屏）'));
+  readCard.append(penLabel,
+    el('p', 'hint', '阅读区点下半屏翻下一屏、点上半屏翻上一屏，整屏上下滚动并留重叠行；手指滑动不翻页。笔侧键若被系统全局手势占用，应用收不到，需在平板系统设置里把笔按键的全局动作关掉或改为应用内。'));
 
   // AI provider
   const p = loadProvider();

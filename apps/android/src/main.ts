@@ -15,6 +15,7 @@ import {
   renderDiscussion, trackReading,
 } from './features';
 import { startBridge } from './bridge';
+import { attachPagingKeys, scrollScreen } from './paging';
 
 pdfjs.GlobalWorkerOptions.workerSrc = workerUrl;
 
@@ -163,6 +164,7 @@ interface ReaderState {
   eraser: boolean;
   inkEnabled: boolean;
   tracker: ReturnType<typeof trackReading>;
+  detachPaging?: () => void;
 }
 
 let R: ReaderState | null = null;
@@ -172,7 +174,7 @@ let bookObjectUrl: string | null = null;
 async function openBook(id: string) {
   const book = await getBook(id);
   if (!book) return;
-  if (R) { R.tracker.stop(); void R.doc.destroy(); R = null; }
+  if (R) { R.tracker.stop(); R.detachPaging?.(); void R.doc.destroy(); R = null; }
   if (bookObjectUrl) URL.revokeObjectURL(bookObjectUrl);
   // Blob URL + range requests: pdf.js reads the 50MB file in chunks
   // instead of us slicing a second full copy of the ArrayBuffer.
@@ -195,6 +197,11 @@ async function openBook(id: string) {
   };
   renderReaderShell();
   await loadPage();
+  const scroller = document.getElementById('scroller');
+  if (scroller && book.lastScroll) {
+    scroller.scrollTop = book.lastScroll
+      * Math.max(0, scroller.scrollHeight - scroller.clientHeight);
+  }
 }
 
 function renderReaderShell() {
@@ -202,18 +209,18 @@ function renderReaderShell() {
   const header = el('header', 'bar reader-bar');
   const back = el('button', 'btn', '← 书库') as HTMLButtonElement;
   back.onclick = () => {
-    if (R) { R.tracker.stop(); void R.doc.destroy(); }
+    if (R) { R.tracker.stop(); R.detachPaging?.(); void R.doc.destroy(); }
     R = null;
     if (bookObjectUrl) { URL.revokeObjectURL(bookObjectUrl); bookObjectUrl = null; }
     void showLibrary();
   };
   const title = el('div', 'title grow', R!.book.title);
-  const prev = el('button', 'btn', '上一页') as HTMLButtonElement;
-  prev.onclick = () => void gotoPage(R!.page - 1);
+  const prev = el('button', 'btn', '上一屏') as HTMLButtonElement;
+  prev.onclick = () => void screenTurn(-1);
   const pageLabel = el('span', 'page-label');
   pageLabel.id = 'page-label';
-  const next = el('button', 'btn', '下一页') as HTMLButtonElement;
-  next.onclick = () => void gotoPage(R!.page + 1);
+  const next = el('button', 'btn', '下一屏') as HTMLButtonElement;
+  next.onclick = () => void screenTurn(1);
   const zoomOut = el('button', 'btn', '－') as HTMLButtonElement;
   zoomOut.onclick = () => { R!.zoom = Math.max(0.5, R!.zoom - 0.2); void loadPage(); };
   const zoomIn = el('button', 'btn', '＋') as HTMLButtonElement;
@@ -272,7 +279,7 @@ function renderReaderShell() {
   const notesBtn = el('button', 'btn', '批注') as HTMLButtonElement;
   notesBtn.onclick = () => void showPdfNotes();
   tools.append(widthSel, eraserBtn, undoBtn, inkToggle, hlBtn, askBtn, notesBtn,
-    el('span', 'hint', '手写笔书写 · 手指翻页/滚动 · 关手写后可长按选字'));
+    el('span', 'hint', '点下半屏下一屏 · 点上半屏上一屏 · 手写笔书写/侧键翻屏 · 关手写后可长按选字'));
   app.append(tools);
 
   const scroller = el('main', 'scroller');
@@ -281,76 +288,93 @@ function renderReaderShell() {
   wrap.id = 'page-wrap';
   scroller.append(wrap);
   app.append(scroller);
+  let scrollSaveTimer = 0;
+  scroller.addEventListener('scroll', () => {
+    window.clearTimeout(scrollSaveTimer);
+    scrollSaveTimer = window.setTimeout(() => {
+      if (!R) return;
+      const max = scroller.scrollHeight - scroller.clientHeight;
+      R.book.lastScroll = max > 0 ? scroller.scrollTop / max : 0;
+      R.book.lastPage = R.page;
+      R.book.updatedAt = Date.now();
+      void putBook(R.book);
+    }, 600);
+  });
 
-  // Finger drag scrolls the page; horizontal swipe turns pages at fit-width.
-  // The ink canvas covers the whole page with touch-action:none (so the pen
-  // never scrolls while writing), which also disables native touch scrolling
-  // — hence scrolling is driven manually here for touch pointers. The pen is
-  // ignored here and only writes. When ink is off, the ink layer lets touches
-  // through and the browser scrolls natively, so manual drag stays out.
+  // 点按翻屏（用户明确要求：点一下翻一屏，不是滑动）：手指点下半屏
+  // 下一屏、上半屏上一屏；手指滑动不翻页、不滚屏，避免误触。只有缩放
+  // 放大（zoom>1）时手指拖动才平移页面看局部。手写笔只书写（侧键翻屏
+  // 走 paging.ts），不参与点按。
+  R!.detachPaging = attachPagingKeys({
+    next: () => void screenTurn(1),
+    prev: () => void screenTurn(-1),
+    enabled: () => !!R && !app.querySelector('.panel'),
+  });
   interface TouchDrag {
-    id: number; startX: number; startY: number;
-    startLeft: number; startTop: number;
-    lastY: number; lastTime: number; vy: number;
+    id: number; startX: number; startY: number; startTime: number;
+    startLeft: number; startTop: number; moved: boolean;
   }
   let drag: TouchDrag | null = null;
-  let inertiaRaf = 0;
-  const stopInertia = () => { if (inertiaRaf) cancelAnimationFrame(inertiaRaf); inertiaRaf = 0; };
   scroller.addEventListener('pointerdown', (e) => {
-    if (e.pointerType !== 'touch' || !R!.inkEnabled) return;
-    stopInertia();
+    if (e.pointerType !== 'touch') return;
     drag = {
-      id: e.pointerId, startX: e.clientX, startY: e.clientY,
-      startLeft: scroller.scrollLeft, startTop: scroller.scrollTop,
-      lastY: e.clientY, lastTime: e.timeStamp, vy: 0,
+      id: e.pointerId, startX: e.clientX, startY: e.clientY, startTime: e.timeStamp,
+      startLeft: scroller.scrollLeft, startTop: scroller.scrollTop, moved: false,
     };
     try { scroller.setPointerCapture(e.pointerId); } catch { /* not critical */ }
   });
   scroller.addEventListener('pointermove', (e) => {
     if (e.pointerType !== 'touch' || !drag || e.pointerId !== drag.id) return;
-    scroller.scrollLeft = drag.startLeft - (e.clientX - drag.startX);
-    scroller.scrollTop = drag.startTop - (e.clientY - drag.startY);
-    const dt = e.timeStamp - drag.lastTime;
-    if (dt > 0) drag.vy = (e.clientY - drag.lastY) / dt; // px per ms
-    drag.lastY = e.clientY;
-    drag.lastTime = e.timeStamp;
+    if (Math.abs(e.clientX - drag.startX) > 12 || Math.abs(e.clientY - drag.startY) > 12) {
+      drag.moved = true;
+    }
+    // 仅放大时拖动平移；适配宽度时滑动什么都不做（不翻页不滚屏）。
+    if (drag.moved && R!.zoom > 1.01) {
+      scroller.scrollLeft = drag.startLeft - (e.clientX - drag.startX);
+      scroller.scrollTop = drag.startTop - (e.clientY - drag.startY);
+    }
   });
   const endDrag = (e: PointerEvent, cancelled: boolean) => {
     if (e.pointerType !== 'touch' || !drag || e.pointerId !== drag.id) return;
-    const dx = e.clientX - drag.startX;
-    const dy = e.clientY - drag.startY;
-    const vy = drag.vy;
+    const wasTap = !drag.moved && e.timeStamp - drag.startTime < 400;
     drag = null;
-    if (cancelled) return;
-    if (Math.abs(dx) > 90 && Math.abs(dx) > Math.abs(dy) * 1.5 && R!.zoom <= 1.01) {
-      void gotoPage(R!.page + (dx < 0 ? 1 : -1));
-      return;
-    }
-    // Momentum: keep scrolling briefly after a flick.
-    let velocity = -vy * 16; // px per frame at 60fps
-    if (Math.abs(velocity) < 2) return;
-    const step = () => {
-      scroller.scrollTop += velocity;
-      velocity *= 0.94;
-      inertiaRaf = Math.abs(velocity) >= 0.5 ? requestAnimationFrame(step) : 0;
-    };
-    inertiaRaf = requestAnimationFrame(step);
+    if (cancelled || !wasTap || app.querySelector('.panel')) return;
+    if (!(window.getSelection()?.isCollapsed ?? true)) return;
+    const rect = scroller.getBoundingClientRect();
+    void screenTurn(e.clientY - rect.top < rect.height / 2 ? -1 : 1);
   };
   scroller.addEventListener('pointerup', (e) => endDrag(e, false));
   scroller.addEventListener('pointercancel', (e) => endDrag(e, true));
 }
 
-async function gotoPage(page: number) {
+/** 整屏翻页：先在当前页内滚一屏（留重叠行），到页底/页顶再跨页。 */
+async function screenTurn(dir: 1 | -1) {
+  if (!R) return;
+  const scroller = document.getElementById('scroller');
+  if (!scroller) return;
+  if (scrollScreen(scroller, dir)) {
+    R.tracker.pageTurned();
+    return;
+  }
+  await gotoPage(R.page + dir, dir > 0 ? 'top' : 'bottom');
+}
+
+async function gotoPage(page: number, land: 'top' | 'bottom' = 'top') {
   if (!R) return;
   const target = Math.min(Math.max(1, page), R.doc.numPages);
   if (target === R.page) return;
   R.page = target;
   R.tracker.pageTurned();
   R.book.lastPage = target;
+  R.book.lastScroll = land === 'bottom' ? 1 : 0;
   R.book.updatedAt = Date.now();
   await putBook(R.book);
   await loadPage();
-  document.getElementById('scroller')?.scrollTo(0, 0);
+  const scroller = document.getElementById('scroller');
+  if (scroller) {
+    scroller.scrollTop = land === 'bottom'
+      ? scroller.scrollHeight - scroller.clientHeight : 0;
+  }
 }
 
 async function loadPage() {
@@ -609,6 +633,7 @@ function attachInk(ink: HTMLCanvasElement, cssW: number, cssH: number, dpr: numb
   ink.addEventListener('pointerdown', (e) => {
     // Palm rejection: only the pen writes. Touch scrolls / turns pages.
     if (e.pointerType !== 'pen' || !R) return;
+    if (e.button !== 0 && e.button !== 5) return; // 侧键(button 2)翻屏，不落墨
     e.preventDefault();
     ink.setPointerCapture(e.pointerId);
     // Pen barrel/eraser button (button 5) or toolbar eraser.
