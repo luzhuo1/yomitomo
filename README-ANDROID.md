@@ -26,14 +26,16 @@
   本机存储），测试连接、拉模型列表；阅读页选中文本「问 AI」，
   批注面板里写想法、发评论、@助手 提问（带原文+上下文+讨论历史）。
   只在显式点击时调用（产品红线）。ChatGPT OAuth 未做。
-- **召唤土土桥接**：与模型通道并存的异步提问。设置页填用户自己的
-  EMQX（与班级大屏同一 broker，wss 地址/账号/密码/通道，不预填
-  个人地址），批注讨论里 @土土 提问，问题经
-  `yomitomo/{channel}/ask` 发出、回复经 `.../reply` 写回讨论串
-  （署名 @土土）；内嵌最小 MQTT 3.1.1 WebSocket 客户端零依赖，
-  QoS 1+持久会话，离线本地排队、讨论串显示等待状态、回复到达
-  弹提示。土土侧 `bridge/check-asks.mjs` 拉问题/发回复，
-  定时检查方式见 `bridge/README.md`。
+- **召唤土土桥接**：与模型通道并存的异步提问，走 GitHub Issues
+  中转（不占 EMQX 额度）。设置页填仓库（默认 `luzhuo1/yomitomo`）与
+  Fine-grained Token（仅该仓库 Issues 读写，本机存储不进备份），
+  批注讨论里 @土土 提问即在仓库建 Issue（标题 `[土土] 书名`，
+  label `tutu-ask`，body 含原文/上下文/问题与机器可读 JSON 块）；
+  土土以带 `<!-- tutu-reply -->` 标记的评论回复并关闭 Issue，
+  平板打开时及每分钟轮询评论，回复写回讨论串（署名 @土土）并弹
+  提示。离线本地排队、讨论串显示等待状态。土土侧
+  `bridge/check-asks.mjs` 列问题/发回复，Token 创建与定时检查方式
+  见 `bridge/README.md`。
 - **蒸馏**：选一本书的划线聚合生成卡片（引文+想法原样），可编辑、
   可选 AI 润色、导出 Markdown、删除；删书后卡片保留。
 - **备份/恢复**：导出 JSON（书库/划线/想法/讨论/笔迹/蒸馏/统计，
@@ -80,7 +82,7 @@
 | EPUB | ✅ 导入/目录/阅读/划线 | AZW3/MOBI 未实现，解析在桌面 main，需搬运 |
 | 网页文章导入 | ✅ URL 抓取+正文提取 | 提取为轻量实现，非桌面 defuddle 全量 |
 | AI 助手/讨论/@助手 | ✅ OpenAI 兼容接口、选段提问、讨论串 | API key 暂存 localStorage，待 Keystore；ChatGPT OAuth 未做 |
-| 召唤土土桥接/@土土 | ✅ MQTT 异步提问，与模型通道并存 | 设置页填用户 EMQX（wss）地址/账号/通道；离线排队、回复提示；土土侧脚本 `bridge/check-asks.mjs`，见 `bridge/README.md`；未真机实测 |
+| 召唤土土桥接/@土土 | ✅ GitHub Issues 异步提问，与模型通道并存 | 设置页填仓库+Fine-grained Token（仅 Issues 读写）；离线排队、轮询回复提示；土土侧脚本 `bridge/check-asks.mjs`，见 `bridge/README.md`；未真机实测 |
 | 蒸馏/沉淀 | ✅ 聚合划线成卡、编辑、AI 润色、导出 MD | 桌面沉淀流程的完整形态待 renderer 挂载 |
 | 微信读书同步 | ✅ 书架/划线/想法/阅读统计增量同步 | 内嵌阅读器降级为跳微信读书 App/外部浏览器；无真实 Key 未实测 |
 | embedding 阅读记忆检索 | ⚠️ 关键词检索已实现，语义检索待原型 | 300M 模型在 WebView 跑 transformers.js 需验证性能/发热；或原生推理 |

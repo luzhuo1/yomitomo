@@ -123,7 +123,7 @@ export async function renderDiscussion(container: HTMLElement, opts: DiscussionO
       const item = el('div', 'comment pending');
       item.append(el('div', 'comment-role', '@土土'));
       item.append(el('div', 'comment-text',
-        p.status === 'queued' ? '问题已排队，连上桥接后自动发出…' : '已召唤土土，等待回复…'));
+        p.status === 'queued' ? '问题已排队，连上 GitHub 后自动发出…' : '已召唤土土，等待回复…'));
       thread.append(item);
     }
     thread.scrollTop = thread.scrollHeight;
@@ -180,7 +180,7 @@ export async function renderDiscussion(container: HTMLElement, opts: DiscussionO
   askTutuBtn.onclick = async () => {
     const question = input.value.trim() || '请解释这段话，并指出它在论证中的作用。';
     if (!bridgeConfigured()) {
-      alert('先在书库「设置」的「召唤土土」里填 MQTT 地址、账号和通道');
+      alert('先在书库「设置」的「召唤土土」里填 GitHub 仓库和 Token');
       return;
     }
     askTutuBtn.disabled = true;
@@ -465,22 +465,18 @@ export async function showSettings(app: HTMLElement, onBack: () => void): Promis
   aiRow.append(saveBtn, testBtn, modelsBtn);
   aiCard.append(aiRow, el('p', 'hint', '支持 DeepSeek、OpenAI、通义、Ollama 等 OpenAI 兼容端点。AI 只在你点「问 AI / @助手」时调用，阅读与批注不依赖它。'));
 
-  // 「召唤土土」桥接：MQTT over WebSocket 连用户自己的 EMQX，异步提问。
+  // 「召唤土土」桥接：GitHub Issues 中转（不占 EMQX 额度），异步提问。
   const b = loadBridge();
-  const bridgeCard = section('召唤土土（桥接通道）');
-  const mqttUrl = field(bridgeCard, 'MQTT 地址（WebSocket）', b.url, 'url', 'wss://你的EMQX地址:8084/mqtt');
-  const mqttUser = field(bridgeCard, 'MQTT 账号', b.username, 'text', '手机端账号');
-  const mqttPass = field(bridgeCard, 'MQTT 密码（只存本机）', b.password, 'password');
-  const mqttChannel = field(bridgeCard, '通道', b.channel, 'text', 'yomitomo-001');
+  const bridgeCard = section('召唤土土（GitHub 中转）');
+  const ghRepo = field(bridgeCard, 'GitHub 仓库（owner/repo）', b.repo, 'text', 'luzhuo1/yomitomo');
+  const ghToken = field(bridgeCard, 'GitHub Token（只存本机，不进备份）', b.token, 'password', 'github_pat_…');
   const bridgeStatus = el('p', 'hint', bridgeConfigured() ? '桥接状态：…' : '未配置。填好后保存，批注讨论里就能 @土土。');
   const readBridgeForm = () => ({
-    url: mqttUrl.value.trim(),
-    username: mqttUser.value.trim(),
-    password: mqttPass.value,
-    channel: mqttChannel.value.trim() || 'yomitomo-001',
+    repo: ghRepo.value.trim() || 'luzhuo1/yomitomo',
+    token: ghToken.value.trim(),
   });
   const bridgeRow = el('div', 'btn-row');
-  const bridgeSave = btn('保存并连接', 'btn primary');
+  const bridgeSave = btn('保存并检查回复', 'btn primary');
   bridgeSave.onclick = () => {
     saveBridge(readBridgeForm());
     onBridgeState((text) => { bridgeStatus.textContent = `桥接状态：${text}`; });
@@ -501,7 +497,7 @@ export async function showSettings(app: HTMLElement, onBack: () => void): Promis
   };
   bridgeRow.append(bridgeSave, bridgeTest);
   bridgeCard.append(bridgeRow, bridgeStatus,
-    el('p', 'hint', '与班级大屏共用同一 EMQX 即可，账号用手机端那个。问题发到 yomitomo/{通道}/ask，土土回复到 yomitomo/{通道}/reply；只在你点 @土土 时外发原文与问题，离线排队。'));
+    el('p', 'hint', '提问会在该仓库创建一个 Issue（标题 [土土] 书名），土土回复评论后自动写回讨论串并关闭 Issue；只在你点 @土土 时外发原文与问题，离线排队。Token 请用 Fine-grained token：GitHub → Settings → Developer settings → Fine-grained tokens，只选这个仓库，权限只给 Issues 读写。'));
   if (bridgeConfigured()) {
     onBridgeState((text) => { bridgeStatus.textContent = `桥接状态：${text}`; });
   }

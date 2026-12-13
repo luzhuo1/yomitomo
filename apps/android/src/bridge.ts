@@ -1,18 +1,20 @@
 // 「召唤土土」桥接通道：与模型 API 通道并存的异步提问通道。
-// 平板经 MQTT over WebSocket 连用户自己的 EMQX（与班级大屏同一 broker，
-// 设置页填写，不预填任何个人地址），把问题发到 yomitomo/{channel}/ask，
-// 土土侧脚本订阅后回复到 yomitomo/{channel}/reply，回复写入批注讨论。
+// 中转走 GitHub Issues（用户决定：EMQX 额度有限，不再占用）：
+// @土土 提问时在用户仓库创建一个 Issue（标题 [土土] 书名，body 含
+// 人类可读的原文/问题 + 机器可读 JSON 块，label tutu-ask），
+// 土土侧脚本读 Issue、把回复作为带 <!-- tutu-reply --> 标记的评论
+// 发回并关闭 Issue；平板定时/打开时轮询评论，回复写入批注讨论。
 // 只在用户显式点 @土土 时外发（产品红线）；离线时问题本地排队。
-// 内嵌最小 MQTT 3.1.1 客户端，零外部依赖、不用境外 CDN。
+// Token 只存本机 localStorage，不进备份导出、不进仓库。
 
+import { Capacitor, CapacitorHttp } from '@capacitor/core';
 import { putComment, uid } from './db';
 
 export interface BridgeSettings {
-  /** wss://host:8084/mqtt */
-  url: string;
-  username: string;
-  password: string;
-  channel: string;
+  /** owner/repo，默认用户自己的 fork */
+  repo: string;
+  /** Fine-grained PAT，仅该仓库 Issues 读写 */
+  token: string;
 }
 
 export interface PendingAsk {
@@ -24,41 +26,53 @@ export interface PendingAsk {
   context: string;
   question: string;
   createdAt: number;
-  /** queued = 还没发出去；waiting = 已发出等回复 */
+  /** queued = 还没发出去；waiting = Issue 已创建，等土土回复评论 */
   status: 'queued' | 'waiting';
+  issueNumber?: number;
+  issueUrl?: string;
 }
 
 const SETTINGS_KEY = 'yomitomo-bridge';
 const PENDING_KEY = 'yomitomo-bridge-pending';
-const CLIENT_ID_KEY = 'yomitomo-bridge-client-id';
+const DEFAULT_REPO = 'luzhuo1/yomitomo';
+const API_BASE = 'https://api.github.com';
+const POLL_MS = 60_000;
 
 export function loadBridge(): BridgeSettings {
   try {
     const raw = JSON.parse(localStorage.getItem(SETTINGS_KEY) || '{}') as Partial<BridgeSettings>;
+    // 旧版 EMQX 设置（url/username/password/channel）直接忽略，仓库回落默认。
     return {
-      url: raw.url || '',
-      username: raw.username || '',
-      password: raw.password || '',
-      channel: raw.channel || 'yomitomo-001',
+      repo: (raw.repo || DEFAULT_REPO).trim(),
+      token: raw.token || '',
     };
   } catch {
-    return { url: '', username: '', password: '', channel: 'yomitomo-001' };
+    return { repo: DEFAULT_REPO, token: '' };
   }
 }
 
 export function saveBridge(s: BridgeSettings): void {
-  // TODO: move MQTT password to Android Keystore, same as provider API key.
-  localStorage.setItem(SETTINGS_KEY, JSON.stringify(s));
+  // TODO: move GitHub token to Android Keystore, same as provider API key.
+  localStorage.setItem(SETTINGS_KEY, JSON.stringify({
+    repo: s.repo.trim() || DEFAULT_REPO,
+    token: s.token.trim(),
+  }));
 }
+
+const repoValid = (repo: string) => /^[\w.-]+\/[\w.-]+$/.test(repo);
 
 export const bridgeConfigured = () => {
   const s = loadBridge();
-  return Boolean(s.url && s.channel);
+  return Boolean(s.token && repoValid(s.repo));
 };
 
 export function loadPending(): PendingAsk[] {
   try {
-    return JSON.parse(localStorage.getItem(PENDING_KEY) || '[]') as PendingAsk[];
+    const list = JSON.parse(localStorage.getItem(PENDING_KEY) || '[]') as PendingAsk[];
+    // 旧 EMQX 时代 waiting 但没有 Issue 的问题，改回排队经 GitHub 重发。
+    return list.map((p) => (p.status === 'waiting' && !p.issueNumber
+      ? { ...p, status: 'queued' as const }
+      : p));
   } catch {
     return [];
   }
@@ -68,180 +82,123 @@ function savePending(list: PendingAsk[]): void {
   localStorage.setItem(PENDING_KEY, JSON.stringify(list));
 }
 
-const askTopic = (channel: string) => `yomitomo/${channel}/ask`;
-const replyTopic = (channel: string) => `yomitomo/${channel}/reply`;
+// ---------------------------------------------------------- GitHub API
+interface GhResponse { status: number; data: unknown }
 
-// ---------------------------------------------------------- MQTT 3.1.1 最小客户端
-const enc = new TextEncoder();
-const dec = new TextDecoder();
-
-function encodeLength(len: number): number[] {
-  const out: number[] = [];
-  do {
-    let b = len % 128;
-    len = Math.floor(len / 128);
-    if (len > 0) b |= 0x80;
-    out.push(b);
-  } while (len > 0);
-  return out;
+async function gh(method: 'GET' | 'POST' | 'PATCH', path: string, body?: unknown): Promise<GhResponse> {
+  const { token } = loadBridge();
+  const url = `${API_BASE}${path}`;
+  const headers: Record<string, string> = {
+    Accept: 'application/vnd.github+json',
+    Authorization: `Bearer ${token}`,
+    'X-GitHub-Api-Version': '2022-11-28',
+  };
+  if (body !== undefined) headers['Content-Type'] = 'application/json';
+  if (Capacitor.isNativePlatform()) {
+    const opts = { url, headers, data: body as Record<string, unknown> | undefined };
+    const res = method === 'GET'
+      ? await CapacitorHttp.get({ url, headers })
+      : method === 'POST'
+        ? await CapacitorHttp.post(opts)
+        : await CapacitorHttp.patch(opts);
+    return { status: res.status, data: res.data };
+  }
+  const res = await fetch(url, {
+    method,
+    headers,
+    body: body === undefined ? undefined : JSON.stringify(body),
+  });
+  const text = await res.text();
+  let data: unknown = null;
+  try { data = text ? JSON.parse(text) : null; } catch { data = text; }
+  return { status: res.status, data };
 }
 
-function encodeString(s: string): number[] {
-  const bytes = enc.encode(s);
-  return [(bytes.length >> 8) & 0xff, bytes.length & 0xff, ...bytes];
+function ghError(status: number, data: unknown): Error {
+  const msg = (data as { message?: string } | null)?.message || '';
+  if (status === 401) return new Error('GitHub Token 无效或已过期，重新生成后填入');
+  if (status === 403) return new Error(`GitHub 拒绝请求（403）${msg ? `：${msg}` : ''}，检查 Token 是否有该仓库 Issues 读写权限`);
+  if (status === 404) return new Error('找不到仓库或 Token 无权访问，检查仓库名与 Token 的仓库范围');
+  return new Error(`GitHub 请求失败：HTTP ${status}${msg ? ` ${msg}` : ''}`);
 }
 
-function packet(type: number, body: number[]): Uint8Array {
-  return new Uint8Array([type, ...encodeLength(body.length), ...body]);
+async function ghOk(method: 'GET' | 'POST' | 'PATCH', path: string, body?: unknown): Promise<unknown> {
+  const { status, data } = await gh(method, path, body);
+  if (status >= 400) throw ghError(status, data);
+  return data;
 }
 
-interface MqttHandlers {
-  onMessage: (topic: string, payload: string) => void;
-  onState: (state: 'connected' | 'disconnected', detail?: string) => void;
+const repoPath = () => {
+  const [owner, repo] = loadBridge().repo.split('/');
+  return `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}`;
+};
+
+// ---------------------------------------------------------- Issue 中转
+function issueBody(ask: PendingAsk): string {
+  const payload = {
+    id: ask.id,
+    bookId: ask.bookId,
+    highlightId: ask.highlightId,
+    bookTitle: ask.bookTitle,
+    quote: ask.quote,
+    context: ask.context,
+    question: ask.question,
+    createdAt: ask.createdAt,
+  };
+  return [
+    `在《${ask.bookTitle}》里划线提问，土土回复请发评论并带 \`<!-- tutu-reply -->\` 标记。`,
+    '',
+    '## 原文',
+    '',
+    `> ${ask.quote.replace(/\n/g, '\n> ')}`,
+    ...(ask.context ? ['', '## 上下文', '', ask.context] : []),
+    '',
+    '## 问题',
+    '',
+    ask.question,
+    '',
+    '<!-- tutu-ask -->',
+    '```json',
+    JSON.stringify(payload, null, 2),
+    '```',
+  ].join('\n');
 }
 
-class MqttWsClient {
-  private ws: WebSocket | null = null;
-  private buf = new Uint8Array(0);
-  private packetId = 0;
-  private pubWaiters = new Map<number, () => void>();
-  private pingTimer: number | undefined;
-  connected = false;
-
-  constructor(private settings: BridgeSettings, private handlers: MqttHandlers) {}
-
-  connect(): void {
-    this.close();
-    let clientId = localStorage.getItem(CLIENT_ID_KEY);
-    if (!clientId) {
-      clientId = `yomitomo-tablet-${uid().slice(0, 8)}`;
-      localStorage.setItem(CLIENT_ID_KEY, clientId);
-    }
-    const ws = new WebSocket(this.settings.url, 'mqtt');
-    ws.binaryType = 'arraybuffer';
-    this.ws = ws;
-    ws.onopen = () => {
-      // CONNECT: protocol MQTT/4, cleanSession=false（持久会话，离线回复由 broker 排队）
-      let flags = 0x00;
-      const payload: number[] = [...encodeString(clientId!)];
-      if (this.settings.username) {
-        flags |= 0x80;
-        payload.push(...encodeString(this.settings.username));
-        if (this.settings.password) {
-          flags |= 0x40;
-          payload.push(...encodeString(this.settings.password));
-        }
-      }
-      const variable = [...encodeString('MQTT'), 4, flags, 0, 60];
-      ws.send(packet(0x10, [...variable, ...payload]));
-    };
-    ws.onmessage = (ev) => this.feed(new Uint8Array(ev.data as ArrayBuffer));
-    ws.onclose = () => {
-      const was = this.connected;
-      this.connected = false;
-      window.clearInterval(this.pingTimer);
-      this.handlers.onState('disconnected', was ? '连接断开' : '连接失败');
-    };
-    ws.onerror = () => { /* onclose follows */ };
+async function createIssue(ask: PendingAsk): Promise<{ number: number; url: string }> {
+  const title = `[土土] 《${ask.bookTitle}》`.slice(0, 120);
+  const body = issueBody(ask);
+  let res = await gh('POST', `${repoPath()}/issues`, { title, body, labels: ['tutu-ask'] });
+  if (res.status === 422) {
+    // label 不存在或无权加 label：不带 label 重试，土土侧靠标题/标记识别。
+    res = await gh('POST', `${repoPath()}/issues`, { title, body });
   }
+  if (res.status >= 400) throw ghError(res.status, res.data);
+  const data = res.data as { number: number; html_url: string };
+  return { number: data.number, url: data.html_url };
+}
 
-  close(): void {
-    window.clearInterval(this.pingTimer);
-    if (this.ws) {
-      this.ws.onclose = null;
-      try { this.ws.send(packet(0xe0, [])); } catch { /* ignore */ }
-      this.ws.close();
-      this.ws = null;
-    }
-    this.connected = false;
-  }
+interface GhComment { id: number; body: string; created_at: string }
 
-  private nextId(): number {
-    this.packetId = (this.packetId % 65535) + 1;
-    return this.packetId;
-  }
+async function fetchReplies(issueNumber: number): Promise<{ text: string; createdAt: number }[]> {
+  const data = await ghOk('GET', `${repoPath()}/issues/${issueNumber}/comments?per_page=100`) as GhComment[];
+  return (Array.isArray(data) ? data : [])
+    .filter((c) => typeof c.body === 'string' && c.body.includes('<!-- tutu-reply -->'))
+    .map((c) => ({
+      text: c.body.replace(/<!--\s*tutu-reply\s*-->/g, '').trim(),
+      createdAt: Date.parse(c.created_at) || Date.now(),
+    }))
+    .filter((r) => r.text);
+}
 
-  subscribe(topic: string): void {
-    const id = this.nextId();
-    const body = [(id >> 8) & 0xff, id & 0xff, ...encodeString(topic), 1];
-    this.ws?.send(packet(0x82, body));
-  }
-
-  publish(topic: string, payload: string): Promise<void> {
-    return new Promise((resolve, reject) => {
-      if (!this.connected || !this.ws) { reject(new Error('未连接')); return; }
-      const id = this.nextId();
-      const body = [...encodeString(topic), (id >> 8) & 0xff, id & 0xff, ...enc.encode(payload)];
-      this.pubWaiters.set(id, resolve);
-      this.ws.send(packet(0x32, body)); // QoS 1
-      setTimeout(() => {
-        if (this.pubWaiters.delete(id)) reject(new Error('发送超时'));
-      }, 10000);
-    });
-  }
-
-  private feed(chunk: Uint8Array): void {
-    const merged = new Uint8Array(this.buf.length + chunk.length);
-    merged.set(this.buf);
-    merged.set(chunk, this.buf.length);
-    this.buf = merged;
-    for (;;) {
-      if (this.buf.length < 2) return;
-      let len = 0;
-      let mult = 1;
-      let i = 1;
-      for (;;) {
-        if (i >= this.buf.length) return;
-        const b = this.buf[i++];
-        len += (b & 0x7f) * mult;
-        mult *= 128;
-        if (!(b & 0x80)) break;
-      }
-      if (this.buf.length < i + len) return;
-      const type = this.buf[0] >> 4;
-      const flags = this.buf[0] & 0x0f;
-      const body = this.buf.slice(i, i + len);
-      this.buf = this.buf.slice(i + len);
-      this.handle(type, flags, body);
-    }
-  }
-
-  private handle(type: number, flags: number, body: Uint8Array): void {
-    if (type === 2) { // CONNACK
-      const rc = body[1];
-      if (rc === 0) {
-        this.connected = true;
-        this.subscribe(replyTopic(this.settings.channel));
-        this.pingTimer = window.setInterval(() => {
-          try { this.ws?.send(packet(0xc0, [])); } catch { /* ignore */ }
-        }, 30000);
-        this.handlers.onState('connected');
-      } else {
-        this.handlers.onState('disconnected', `broker 拒绝连接（代码 ${rc}），检查账号密码`);
-        this.ws?.close();
-      }
-    } else if (type === 3) { // PUBLISH
-      const topicLen = (body[0] << 8) | body[1];
-      const topic = dec.decode(body.slice(2, 2 + topicLen));
-      let offset = 2 + topicLen;
-      const qos = (flags >> 1) & 0x03;
-      if (qos > 0) {
-        const id = (body[offset] << 8) | body[offset + 1];
-        offset += 2;
-        if (qos === 1) this.ws?.send(packet(0x40, [(id >> 8) & 0xff, id & 0xff]));
-      }
-      this.handlers.onMessage(topic, dec.decode(body.slice(offset)));
-    } else if (type === 4) { // PUBACK
-      const id = (body[0] << 8) | body[1];
-      this.pubWaiters.get(id)?.();
-      this.pubWaiters.delete(id);
-    }
-  }
+async function closeIssue(issueNumber: number): Promise<void> {
+  try {
+    await gh('PATCH', `${repoPath()}/issues/${issueNumber}`, { state: 'closed' });
+  } catch { /* 土土侧回复时也会关闭，失败不影响本地落盘 */ }
 }
 
 // ---------------------------------------------------------- 桥接管理器
-let client: MqttWsClient | null = null;
-let reconnectTimer: number | undefined;
+let pollTimer: number | undefined;
+let polling = false;
 let stateListener: ((text: string) => void) | null = null;
 
 export function onBridgeState(fn: ((text: string) => void) | null): void {
@@ -256,106 +213,104 @@ function toast(text: string): void {
   setTimeout(() => n.remove(), 5000);
 }
 
-async function flushQueue(): Promise<void> {
-  if (!client?.connected) return;
-  const settings = loadBridge();
+function reportState(extra?: string): void {
   const pending = loadPending();
-  let changed = false;
-  for (const ask of pending) {
-    if (ask.status !== 'queued') continue;
-    try {
-      await client.publish(askTopic(settings.channel), JSON.stringify({
-        id: ask.id,
-        bookTitle: ask.bookTitle,
-        quote: ask.quote,
-        context: ask.context,
-        question: ask.question,
-        createdAt: ask.createdAt,
-      }));
-      ask.status = 'waiting';
-      changed = true;
-    } catch {
-      break;
+  const waiting = pending.filter((p) => p.status === 'waiting').length;
+  const queued = pending.filter((p) => p.status === 'queued').length;
+  const time = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+  const parts = [`上次检查 ${time}`];
+  if (waiting) parts.push(`等待土土回复 ${waiting} 个`);
+  if (queued) parts.push(`排队待发 ${queued} 个`);
+  if (!waiting && !queued) parts.push('没有待回复的问题');
+  stateListener?.(extra ? `${extra}（${parts.join('，')}）` : parts.join('，'));
+}
+
+/** 发出排队问题（建 Issue）并轮询等待中的 Issue 评论收回复。 */
+export async function pollBridge(): Promise<void> {
+  if (polling || !bridgeConfigured()) return;
+  polling = true;
+  try {
+    let pending = loadPending();
+    let changed = false;
+    for (const ask of pending) {
+      if (ask.status !== 'queued') continue;
+      try {
+        const issue = await createIssue(ask);
+        ask.status = 'waiting';
+        ask.issueNumber = issue.number;
+        ask.issueUrl = issue.url;
+        changed = true;
+      } catch (err) {
+        // 网络/权限问题：留在队列，下轮再试；状态行给出原因。
+        if (changed) savePending(pending);
+        stateListener?.(err instanceof Error ? err.message : String(err));
+        return;
+      }
     }
-  }
-  if (changed) {
-    savePending(pending);
-    window.dispatchEvent(new CustomEvent('yomitomo-bridge-pending'));
+    if (changed) {
+      savePending(pending);
+      window.dispatchEvent(new CustomEvent('yomitomo-bridge-pending'));
+    }
+
+    for (const ask of [...pending]) {
+      if (ask.status !== 'waiting' || !ask.issueNumber) continue;
+      let replies: { text: string; createdAt: number }[];
+      try {
+        replies = await fetchReplies(ask.issueNumber);
+      } catch {
+        continue; // 单个 Issue 拉取失败不阻塞其他，下轮重试
+      }
+      if (!replies.length) continue;
+      for (const reply of replies) {
+        await putComment({
+          id: uid(),
+          bookId: ask.bookId,
+          highlightId: ask.highlightId,
+          role: 'assistant',
+          author: 'tutu',
+          text: reply.text,
+          createdAt: reply.createdAt,
+        });
+      }
+      pending = pending.filter((p) => p.id !== ask.id);
+      savePending(pending);
+      void closeIssue(ask.issueNumber);
+      toast(`土土回复了《${ask.bookTitle}》里的问题`);
+      window.dispatchEvent(new CustomEvent('yomitomo-bridge-reply', { detail: { bookId: ask.bookId } }));
+    }
+    reportState();
+  } finally {
+    polling = false;
   }
 }
 
-async function handleReply(payload: string): Promise<void> {
-  let data: { id?: string; text?: string; createdAt?: number };
-  try { data = JSON.parse(payload) as typeof data; } catch { return; }
-  if (!data.id || !data.text) return;
-  const pending = loadPending();
-  const ask = pending.find((p) => p.id === data.id);
-  if (!ask) return; // 不是本机的问题，或已处理
-  await putComment({
-    id: uid(),
-    bookId: ask.bookId,
-    highlightId: ask.highlightId,
-    role: 'assistant',
-    author: 'tutu',
-    text: data.text,
-    createdAt: data.createdAt ?? Date.now(),
-  });
-  savePending(pending.filter((p) => p.id !== data.id));
-  toast(`土土回复了《${ask.bookTitle}》里的问题`);
-  window.dispatchEvent(new CustomEvent('yomitomo-bridge-reply', { detail: { bookId: ask.bookId } }));
-}
-
-/** 启动/重启桥接连接（应用启动与设置保存后调用）。未配置时静默跳过。 */
+/** 启动桥接：立即检查一次，之后每分钟轮询（无待回复时只发排队、不拉评论）。 */
 export function startBridge(): void {
-  window.clearTimeout(reconnectTimer);
-  client?.close();
-  client = null;
+  window.clearInterval(pollTimer);
+  pollTimer = undefined;
   if (!bridgeConfigured()) {
     stateListener?.('未配置');
     return;
   }
-  const settings = loadBridge();
-  client = new MqttWsClient(settings, {
-    onMessage: (_topic, payload) => void handleReply(payload),
-    onState: (state, detail) => {
-      if (state === 'connected') {
-        stateListener?.('已连接');
-        void flushQueue();
-      } else {
-        stateListener?.(detail ?? '未连接');
-        window.clearTimeout(reconnectTimer);
-        reconnectTimer = window.setTimeout(startBridge, 15000);
-      }
-    },
-  });
-  stateListener?.('连接中…');
-  client.connect();
+  void pollBridge();
+  pollTimer = window.setInterval(() => {
+    if (document.visibilityState === 'visible') void pollBridge();
+  }, POLL_MS);
 }
 
-/** 测试连接：连上并订阅成功即返回，超时/拒绝抛错。 */
-export function testBridge(): Promise<string> {
-  return new Promise((resolve, reject) => {
-    if (!bridgeConfigured()) { reject(new Error('先填 MQTT 地址和通道')); return; }
-    const settings = loadBridge();
-    const probe = new MqttWsClient(settings, {
-      onMessage: () => { /* ignore */ },
-      onState: (state, detail) => {
-        if (state === 'connected') {
-          probe.close();
-          resolve('连接成功');
-        } else if (detail && detail !== '连接断开') {
-          reject(new Error(detail));
-        }
-      },
-    });
-    probe.connect();
-    setTimeout(() => { probe.close(); reject(new Error('连接超时，检查地址/端口/网络')); }, 10000);
-  });
+/** 测试连接：能读到仓库且 Token 可用即通过。 */
+export async function testBridge(): Promise<string> {
+  if (!bridgeConfigured()) throw new Error('先填仓库（owner/repo）和 GitHub Token');
+  const data = await ghOk('GET', repoPath()) as { full_name?: string; has_issues?: boolean };
+  if (data.has_issues === false) throw new Error('该仓库未开启 Issues，请先在仓库 Settings 里打开');
+  // 再探一次 Issues 列表，确认 Token 的 Issues 权限范围。
+  await ghOk('GET', `${repoPath()}/issues?state=open&per_page=1`);
+  return `连接成功：${data.full_name ?? loadBridge().repo}`;
 }
 
 /**
- * 向土土提问：问题立即存本地排队，连上后自动发出；回复异步到达，
- * 写入同一讨论串。返回 pending 记录供界面显示等待状态。
+ * 向土土提问：问题立即存本地排队，随即尝试建 Issue 发出；
+ * 回复异步到达（轮询评论），写入同一讨论串。
  */
 export async function askTutu(opts: {
   bookId: string;
@@ -366,7 +321,7 @@ export async function askTutu(opts: {
   question: string;
 }): Promise<PendingAsk> {
   if (!bridgeConfigured()) {
-    throw new Error('先在书库「设置」的「召唤土土」里填 MQTT 地址、账号和通道');
+    throw new Error('先在书库「设置」的「召唤土土」里填 GitHub 仓库和 Token');
   }
   const ask: PendingAsk = {
     id: uid(),
@@ -380,8 +335,7 @@ export async function askTutu(opts: {
     status: 'queued',
   };
   savePending([...loadPending(), ask]);
-  if (!client) startBridge();
-  await flushQueue();
+  await pollBridge();
   return loadPending().find((p) => p.id === ask.id) ?? ask;
 }
 

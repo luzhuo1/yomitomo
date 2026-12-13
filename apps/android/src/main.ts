@@ -656,5 +656,5 @@ function attachInk(ink: HTMLCanvasElement, cssW: number, cssH: number, dpr: numb
 }
 
 window.addEventListener('resize', () => { if (R) void loadPage(); });
-startBridge(); // 召唤土土桥接：已配置则连接并收取排队回复，未配置静默跳过
+startBridge(); // 召唤土土桥接（GitHub Issues 中转）：已配置则发出排队问题并轮询回复，未配置静默跳过
 void showLibrary();
