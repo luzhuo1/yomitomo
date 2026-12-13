@@ -16,6 +16,10 @@ import {
   loadProvider, saveProvider, providerConfigured, testProvider, listModels,
   askAboutPassage, chat, type ChatMessage,
 } from './ai';
+import {
+  loadWeReadKey, saveWeReadKey, testWeReadKey, syncWeRead,
+  loadSyncState, loadWeReadStats, wereadOpenUrl,
+} from './weread';
 
 export const el = (tag: string, cls?: string, text?: string) => {
   const n = document.createElement(tag);
@@ -415,20 +419,70 @@ export async function showSettings(app: HTMLElement, onBack: () => void): Promis
   aiRow.append(saveBtn, testBtn, modelsBtn);
   aiCard.append(aiRow, el('p', 'hint', '支持 DeepSeek、OpenAI、通义、Ollama 等 OpenAI 兼容端点。AI 只在你点「问 AI / @助手」时调用，阅读与批注不依赖它。'));
 
-  // WeRead entry (sync itself is a later step; settings persist now)
-  const wrCard = section('微信读书');
-  const wrKey = field(wrCard, '微信读书 API key', localStorage.getItem('weread-api-key') || '', 'password');
-  const wrRow = el('div', 'btn-row');
-  const wrSave = btn('保存');
-  wrSave.onclick = () => {
-    localStorage.setItem('weread-api-key', wrKey.value.trim());
-    wrSave.textContent = '已保存';
-    setTimeout(() => { wrSave.textContent = '保存'; }, 1500);
+  // WeRead sync via official Gateway API with the user's own key.
+  const wrCard = section('微信读书同步');
+  const wrKey = field(wrCard, '微信读书 API Key（wrk- 开头，只存本机，不进备份）',
+    loadWeReadKey(), 'password', 'wrk-…');
+  const wrStatus = el('p', 'hint');
+  const drawWrStatus = () => {
+    const st = loadSyncState();
+    const stats = loadWeReadStats();
+    const lines: string[] = [];
+    if (!loadWeReadKey()) {
+      lines.push('获取路径：微信读书 App → 我的 → 右上角设置 → 微信读书 Skill → 获取 API Key。');
+    }
+    if (st.lastSyncAt) lines.push(`上次同步：${new Date(st.lastSyncAt).toLocaleString()}${st.lastResult ? ` · ${st.lastResult}` : ''}`);
+    if (stats) lines.push(`微信读书累计阅读 ${(stats.totalReadTime / 3600).toFixed(1)} 小时${stats.readDays ? ` · ${stats.readDays} 天` : ''}`);
+    if (st.lastError) lines.push(`上次出错：${st.lastError}`);
+    wrStatus.textContent = lines.join(' ');
   };
-  const wrOpen = btn('在浏览器打开微信读书');
-  wrOpen.onclick = () => window.open('https://weread.qq.com', '_blank');
-  wrRow.append(wrSave, wrOpen);
-  wrCard.append(wrRow, el('p', 'hint', '同步（书架/划线/统计）尚未接入，key 先存本机；内嵌阅读器在安卓降级为外部浏览器。'));
+  drawWrStatus();
+  const wrRow = el('div', 'btn-row');
+  const wrSave = btn('验证并保存', 'btn primary');
+  wrSave.onclick = async () => {
+    const key = wrKey.value.trim();
+    if (!key) { alert('先填 API Key'); return; }
+    wrSave.disabled = true;
+    wrStatus.textContent = '正在验证 API Key…';
+    try {
+      await testWeReadKey(key);
+      saveWeReadKey(key);
+      wrStatus.textContent = 'API Key 有效，已保存。点「立即同步」拉取书架、划线、想法和阅读统计。';
+    } catch (err) {
+      wrStatus.textContent = `验证失败：${err instanceof Error ? err.message : String(err)}`;
+    }
+    wrSave.disabled = false;
+  };
+  const wrSync = btn('立即同步');
+  wrSync.onclick = async () => {
+    if (wrKey.value.trim() && wrKey.value.trim() !== loadWeReadKey()) saveWeReadKey(wrKey.value.trim());
+    if (!loadWeReadKey()) { alert('先填 API Key 并验证保存'); return; }
+    wrSync.disabled = true;
+    try {
+      await syncWeRead((text) => { wrStatus.textContent = text; });
+    } catch (err) {
+      wrStatus.textContent = `同步失败：${err instanceof Error ? err.message : String(err)}`;
+    }
+    wrSync.disabled = false;
+    drawWrStatus();
+  };
+  const wrForce = btn('强制全量同步');
+  wrForce.onclick = async () => {
+    if (!loadWeReadKey()) { alert('先填 API Key 并验证保存'); return; }
+    wrForce.disabled = true;
+    try {
+      await syncWeRead((text) => { wrStatus.textContent = text; }, true);
+    } catch (err) {
+      wrStatus.textContent = `同步失败：${err instanceof Error ? err.message : String(err)}`;
+    }
+    wrForce.disabled = false;
+    drawWrStatus();
+  };
+  const wrOpen = btn('获取 API Key');
+  wrOpen.onclick = () => window.open('https://weread.qq.com/r/weread-skills', '_blank');
+  wrRow.append(wrSave, wrSync, wrForce, wrOpen);
+  wrCard.append(wrRow, wrStatus,
+    el('p', 'hint', '同步把微信读书书架、划线、想法和阅读时长拉到本机书库（增量同步，无变化的书跳过）；只在你点同步时联网，Key 不经过 Yomitomo 服务端。'));
 
   // Reading memory: keyword search now, embedding later
   const memCard = section('阅读记忆检索');
@@ -543,6 +597,11 @@ export async function showStats(app: HTMLElement, onBack: () => void): Promise<v
     cards.append(card);
   }
   main.append(cards);
+  const wrStats = loadWeReadStats();
+  if (wrStats) {
+    main.append(el('p', 'hint',
+      `微信读书累计阅读 ${fmt(wrStats.totalReadTime)}${wrStats.readDays ? ` · ${wrStats.readDays} 天` : ''}（已计入上方累计与最近 7 天）`));
+  }
 
   main.append(el('h2', 'settings-title', '最近 7 天'));
   const days: { date: string; seconds: number }[] = [];
@@ -703,4 +762,46 @@ export async function showDistillations(app: HTMLElement, onBack: () => void): P
   };
 
   await draw();
+}
+
+// ---------------------------------------------------------- weread book
+/** Remote WeRead book: no local file, so show intro/progress/annotations
+ * and jump to the WeRead app for actual reading. */
+export async function showWeReadBook(app: HTMLElement, bookId: string, onBack: () => void): Promise<void> {
+  const book = await getBook(bookId);
+  if (!book?.weread) { onBack(); return; }
+  const meta = book.weread;
+  app.innerHTML = '';
+  const header = el('header', 'bar reader-bar');
+  const back = btn('← 书库');
+  back.onclick = onBack;
+  const openApp = btn('在微信读书打开', 'btn primary');
+  openApp.onclick = () => { window.location.href = wereadOpenUrl(meta.bookId); };
+  const openWeb = btn('网页版');
+  openWeb.onclick = () => window.open('https://weread.qq.com', '_blank');
+  header.append(back, el('div', 'title grow', book.title), openApp, openWeb);
+  app.append(header);
+
+  const main = el('main', 'library');
+  app.append(main);
+  main.append(el('p', 'book-meta',
+    `微信读书${book.author ? ` · ${book.author}` : ''} · 进度 ${Math.round(meta.readingProgress)}%`
+    + ` · 划线 ${meta.noteCount} 条 · 想法 ${meta.reviewCount} 条`
+    + `${meta.readingTime ? ` · 阅读 ${Math.round(meta.readingTime / 60)} 分钟` : ''}`));
+  if (meta.intro) main.append(el('p', 'empty', meta.intro));
+  main.append(el('h2', 'settings-title', '划线与想法'));
+  const highlights = await getBookHighlights(book.id);
+  if (!highlights.length) main.append(el('p', 'empty', '还没有同步到划线。在微信读书里划线后，回来点「立即同步」。'));
+  for (const h of highlights) {
+    const item = el('div', 'note-item');
+    item.append(el('div', 'note-quote', h.text));
+    if (h.thought) item.append(el('div', 'note-thought', h.thought));
+    item.append(el('div', 'book-meta',
+      `${h.chapterTitle ?? ''} · ${new Date(h.createdAt).toLocaleDateString()}`));
+    item.onclick = async () => {
+      const { body } = openPanel(app, '批注');
+      await renderDiscussion(body, { book, highlight: h, quote: h.text });
+    };
+    main.append(item);
+  }
 }

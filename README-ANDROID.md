@@ -35,12 +35,17 @@
   今日/累计/最近 7 天/按书。
 - **阅读记忆**：关键词检索划线/想法/蒸馏（无 AI 可用）；
   embedding 语义检索留设置入口说明，待原型验证。
-- **微信读书**：设置入口（API key 本机存储 + 外部浏览器打开），
-  同步未接入。
+- **微信读书同步**：官方 Gateway API（用户自己的 wrk- API Key，
+  本机存储、不进备份）。设置页验证并保存 Key、立即同步/强制全量；
+  书架书籍进本地书库（微信读书来源，进度/划线数展示，点开看
+  简介与全部划线想法，可跳微信读书 App 阅读），划线与想法同步为
+  本地批注（确定性 id 增量 upsert，远端删除的同步批注会移除，
+  本地批注不动），阅读时长计入统计。增量同步按书架 sort +
+  划线/想法计数跳过无变化的书。同步只在用户点按时联网。
 - 以上均已挂到 DesktopApi 适配层对应路由（ebook.importFile、
   article.importUrl、provider.*、data.backup/restore、
   library.distillations.list/quickSearch、readingMemory.library.search、
-  weRead.get/saveSettings、article.readStatsSummaries）。
+  weRead.test/sync/getState/getBook/queryReadingStats、article.readStatsSummaries）。
 
 第一轮（MVP 纵切）：
 
@@ -68,7 +73,7 @@
 | 网页文章导入 | ✅ URL 抓取+正文提取 | 提取为轻量实现，非桌面 defuddle 全量 |
 | AI 助手/讨论/@助手 | ✅ OpenAI 兼容接口、选段提问、讨论串 | API key 暂存 localStorage，待 Keystore；ChatGPT OAuth 未做 |
 | 蒸馏/沉淀 | ✅ 聚合划线成卡、编辑、AI 润色、导出 MD | 桌面沉淀流程的完整形态待 renderer 挂载 |
-| 微信读书同步 | ⚠️ 设置入口已留，同步未接入 | API 同步可移植；内嵌阅读器降级为外部浏览器打开 |
+| 微信读书同步 | ✅ 书架/划线/想法/阅读统计增量同步 | 内嵌阅读器降级为跳微信读书 App/外部浏览器；无真实 Key 未实测 |
 | embedding 阅读记忆检索 | ⚠️ 关键词检索已实现，语义检索待原型 | 300M 模型在 WebView 跑 transformers.js 需验证性能/发热；或原生推理 |
 | 备份/恢复 | ✅ JSON 导出/合并导入，可选含原文件 | 与桌面互通靠备份文件（无实时同步） |
 | 阅读统计 | ✅ 时长/翻页/划线，今日/7天/按书 | 本地统计 |

@@ -3,7 +3,23 @@
 // so a later move to @capacitor-community/sqlite is a storage-layer swap,
 // not a data-model change.
 
-export type BookFormat = 'pdf' | 'epub' | 'article';
+export type BookFormat = 'pdf' | 'epub' | 'article' | 'weread';
+
+export interface WeReadMeta {
+  bookId: string;
+  cover?: string;
+  intro?: string;
+  /** 0..100 */
+  readingProgress: number;
+  noteCount: number;
+  reviewCount: number;
+  /** Notebook sort cursor; doubles as the incremental-sync change marker. */
+  sort?: number;
+  readingTime?: number;
+  lastReadAt?: number;
+  chapters: { chapterUid: number; chapterIdx: number; title: string }[];
+  syncedAt: number;
+}
 
 export interface BookRecord {
   id: string;
@@ -24,6 +40,8 @@ export interface BookRecord {
   data: ArrayBuffer;
   /** Extracted article HTML (format==='article'). */
   contentHtml?: string;
+  /** Present for format==='weread' (remote book, no local file). */
+  weread?: WeReadMeta;
 }
 
 export interface InkPoint {
@@ -60,6 +78,9 @@ export interface Highlight {
   /** User's own thought, stored verbatim — never rewritten by AI. */
   thought?: string;
   createdAt: number;
+  /** 'weread' for synced annotations (upserted by deterministic id). */
+  source?: 'weread';
+  chapterTitle?: string;
 }
 
 export interface CommentRecord {
@@ -234,6 +255,7 @@ export async function addReadingStat(bookId: string, seconds: number, pagesTurne
     pagesTurned: (existing?.pagesTurned ?? 0) + pagesTurned,
   } satisfies ReadingStat));
 }
+export const putReadingStat = (r: ReadingStat) => tx('stats', 'readwrite', (o) => o.put(r));
 export const listStats = () =>
   tx<ReadingStat[]>('stats', 'readonly', (s) => s.getAll() as IDBRequest<ReadingStat[]>);
 

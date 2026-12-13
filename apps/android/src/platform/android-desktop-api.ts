@@ -19,6 +19,10 @@ import {
 import { parseEpub } from '../epub';
 import { importArticleUrl } from '../article';
 import { loadProvider, saveProvider, testProvider, listModels, type ProviderSettings } from '../ai';
+import {
+  loadWeReadKey, saveWeReadKey, testWeReadKey, syncWeRead,
+  loadSyncState, loadWeReadStats, fetchWeReadStats, wereadOpenUrl, wereadLocalId,
+} from '../weread';
 
 export class NotImplementedError extends Error {
   constructor(feature: string) {
@@ -382,13 +386,35 @@ export function createAndroidDesktopApi(): AndroidDesktopApi {
   const readingMemory = api.readingMemory as Record<string, Record<string, unknown>>;
   readingMemory.library.search = library.quickSearch as Record<string, unknown>;
 
-  // WeRead: settings persist; sync itself not yet wired.
+  // WeRead sync via official Gateway API (user's own key, local only).
   const weRead = api.weRead as Record<string, unknown>;
-  weRead.getSettings = async () => ({ apiKey: localStorage.getItem('weread-api-key') || '' });
-  weRead.saveSettings = async (s: { apiKey?: string }) => {
-    localStorage.setItem('weread-api-key', s.apiKey ?? '');
+  weRead.getSettings = async () => ({
+    configured: Boolean(loadWeReadKey()),
+    apiKey: loadWeReadKey(),
+    lastSyncAt: loadSyncState().lastSyncAt,
+    message: loadSyncState().lastError || loadSyncState().lastResult,
+  });
+  weRead.saveSettings = async (s: { apiKey?: string }) => saveWeReadKey((s.apiKey ?? '').trim());
+  weRead.readApiKey = async () => loadWeReadKey();
+  weRead.test = async (apiKey?: string) => {
+    await testWeReadKey((apiKey ?? loadWeReadKey()).trim());
+    return { ok: true, message: 'OK' };
   };
-  weRead.readApiKey = async () => localStorage.getItem('weread-api-key') || '';
+  weRead.sync = async () => syncWeRead();
+  weRead.syncBook = async () => syncWeRead(undefined, true);
+  weRead.getState = async () => ({
+    ...loadSyncState(),
+    configured: Boolean(loadWeReadKey()),
+    stats: loadWeReadStats(),
+  });
+  weRead.getBook = async (bookId: string) => getBook(wereadLocalId(bookId));
+  weRead.getReadingStats = async () => loadWeReadStats();
+  weRead.queryReadingStats = async (mode = 'overall') => fetchWeReadStats(String(mode));
+  weRead.open = async (bookId: string) => { window.location.href = wereadOpenUrl(bookId); };
+  // In-app web reader degrades to the WeRead app / external browser.
+  weRead.closeReader = async () => undefined;
+  weRead.setReaderBounds = async () => undefined;
+  weRead.turnReaderPage = async () => undefined;
 
   const annotations = api.annotations as Record<string, unknown>;
   annotations.onDiscussionWindowState = noopEvent;

@@ -11,7 +11,7 @@ import {
 import { parseEpub } from './epub';
 import { importArticleUrl } from './article';
 import {
-  openTextBook, showSettings, showStats, showDistillations,
+  openTextBook, showSettings, showStats, showDistillations, showWeReadBook,
   renderDiscussion, trackReading,
 } from './features';
 
@@ -65,9 +65,14 @@ async function showLibrary() {
     const info = el('div', 'book-info');
     info.append(el('div', 'book-title', b.title));
     const unit = b.format === 'pdf' ? '页' : b.format === 'epub' ? '章' : '';
-    const progress = b.format === 'article' ? '网页文章' : `${b.pageCount} ${unit} · 读到第 ${b.lastPage} ${unit}`;
+    const progress = b.format === 'article' ? '网页文章'
+      : b.format === 'weread'
+        ? `进度 ${Math.round(b.weread?.readingProgress ?? 0)}% · 划线 ${b.weread?.noteCount ?? 0} 条`
+        : `${b.pageCount} ${unit} · 读到第 ${b.lastPage} ${unit}`;
+    const formatLabel = b.format === 'weread' ? '微信读书' : b.format.toUpperCase();
+    const sizeLabel = b.format === 'weread' ? '' : ` · ${(b.size / 1024 / 1024).toFixed(1)} MB`;
     info.append(el('div', 'book-meta',
-      `${b.format.toUpperCase()}${b.author ? ` · ${b.author}` : ''} · ${progress} · ${(b.size / 1024 / 1024).toFixed(1)} MB`));
+      `${formatLabel}${b.author ? ` · ${b.author}` : ''} · ${progress}${sizeLabel}`));
     const open = el('button', 'btn primary', '打开') as HTMLButtonElement;
     open.onclick = () => void openAnyBook(b.id, b.format);
     const del = el('button', 'btn danger', '删除') as HTMLButtonElement;
@@ -85,6 +90,7 @@ async function showLibrary() {
 async function openAnyBook(id: string, format: BookRecord['format']) {
   try {
     if (format === 'pdf') await openBook(id);
+    else if (format === 'weread') await showWeReadBook(app, id, () => void showLibrary());
     else await openTextBook(app, id, () => void showLibrary());
   } catch (err) {
     alert(`打开失败：${err instanceof Error ? err.message : String(err)}`);
